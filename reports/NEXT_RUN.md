@@ -1,17 +1,13 @@
 # BuoyLine — Handoff
 
-Đọc file này trước mỗi lượt, xác minh Git/runtime thực tế.
+- Phase 2; bắt buộc work/buoyline-phase2 tracking origin/work/buoyline-phase2; không push/merge main.
+- HEAD đầu lượt 281b41c, ahead 1, clean. Xác minh HEAD/status/push thực tế trước khi sửa.
+- Đọc reports/2026-12-02-1440.md và reports/2026-12-02-1240.md.
+- PASS: payload/manifest và compiler inputs; fixture mới bảo toàn tệp .dpqtmp có sẵn và rollback tệp ghi trước lỗi. Full suite 30 passed, 2 skipped; compileall và diff check exit 0.
+- BLOCKED: ISCC/QGIS không tìm thấy trên PATH; QGIS Python test skip; SPOT6 repo riêng skip.
 
-- Phase 2, nhánh bắt buộc work/buoyline-phase2, upstream origin/work/buoyline-phase2. Không push/merge main.
-- HEAD đầu lượt 9343142, clean. HEAD mới cần xác minh qua git log; không suy diễn commit/push từ báo cáo.
-- Báo cáo mới nhất: reports/2026-12-02-1240.md; báo cáo trước: reports/2026-12-02-1043.md.
-- PASS: Source/include tồn tại với payload thực; toàn bộ file payload khớp SHA-256 manifest sau ánh xạ staging/installed path. Hai test mới trong installer/tests/test_installer.py. Full suite 29 passed, 2 skipped, compileall và diff check exit 0.
-- Hash nội dung payload ổn định ở lượt trước; manifest provenance có timestamp/host nên không byte-identical.
-- BLOCKED: ISCC và QGIS CLI không tìm thấy trên PATH, QGIS Python runtime skip. SPOT6 repo riêng skip.
-
-## Việc tiếp theo
-1. Xác minh commit/push và trạng thái checkout; nếu có thay đổi dở, bảo toàn và tiếp tục đúng phạm vi.
-2. P1: audit output/version contract make_setup.ps1 và upgrade/rollback trong install_profiles.ps1, uninstall_profiles.ps1, DayPhaoQGIS.iss. Chọn một nhóm độc lập, ưu tiên fixture lỗi giữa cài đặt; thêm test hồi quy. Test hiện có đã kiểm tra cài lại cùng phiên bản, conflict và giữ file sửa khi gỡ.
-3. Khi ISCC khả dụng, build EXE và ghi SHA-256. Khi QGIS 3/4 runtime khả dụng, kiểm tra provider, raster/CRS, output/topology, install/upgrade/uninstall thật. Không tự cài toolchain hoặc đụng profile thật.
-4. Đánh giá precision/recall/F1 chỉ khi có nhãn độc lập; nếu thiếu ghi NOT TESTED.
-5. Chạy focused + full pytest, compileall, diff check, ghi báo cáo và cập nhật handoff. Commit từng nhóm đã test; chỉ push nhánh làm việc khi được phép, dừng tại approval gate.
+## Tiếp theo
+1. P1: kiểm tra rollback khi checksum sau move thất bại (ghi nhận $written quá muộn), bảo toàn marker cũ và tránh overwrite đích phát sinh sau precheck. Chọn một fixture độc lập, tái hiện trước sửa. Không tuyên bố rollback hoàn chỉnh.
+2. P1/P2: audit upgrade ownership/manifest và version/output contract make_setup.ps1. Không ghi đè tệp người dùng.
+3. Khi ISCC/QGIS có sẵn, build EXE và kiểm QGIS3/4 thực; không cài toolchain hoặc sửa profile thật. Đánh giá độ chính xác chỉ khi có nhãn độc lập.
+4. Chạy focused/full pytest, compileall, diff check; báo cáo, commit từng nhóm. Chỉ push nhánh làm việc khi được phép, dừng tại approval gate.

@@ -175,8 +175,15 @@ foreach ($profile in $profiles) {
             }
             # Hau to ngan: ten tam dai lam duong dan vuot 260 ky tu tren profile sau.
             $temporary = "$($step.Destination).dpqtmp"
-            Copy-Item -LiteralPath $step.Source -Destination $temporary -Force
-            Move-Item -LiteralPath $temporary -Destination $step.Destination -Force
+            # Never overwrite an existing temporary file, even if it looks like ours.
+            [System.IO.File]::Copy($step.Source, $temporary, $false)
+            try {
+                Move-Item -LiteralPath $temporary -Destination $step.Destination -Force
+            } finally {
+                if (Test-Path -LiteralPath $temporary -PathType Leaf) {
+                    Remove-Item -LiteralPath $temporary -Force
+                }
+            }
             if ((Get-Sha256 $step.Source) -ne (Get-Sha256 $step.Destination)) {
                 throw "Checksum mismatch after copy: $($step.Destination)"
             }

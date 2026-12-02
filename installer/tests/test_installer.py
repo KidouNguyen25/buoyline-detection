@@ -255,6 +255,20 @@ def test_xung_dot_tep_giu_nguyen_ban_cua_nguoi_dung_va_khong_cai_do_dang():
             assert path.is_file(), "profile khong xung dot van phai cai duoc"
 
 
+def test_install_failure_preserves_existing_temporary_file():
+    payload = build_payload_once()
+    with tempfile.TemporaryDirectory() as tmp:
+        qgis_root = make_qgis_root(Path(tmp), profiles=(("QGIS3", "default"),))
+        scripts = scripts_dir(qgis_root, "QGIS3", "default")
+        (scripts / PRIVATE_DIR).mkdir()
+        foreign = scripts / PRIVATE_DIR / (V8_PRIVATE + ".dpqtmp")
+        foreign.write_bytes(b"user-owned temporary file")
+        result = install(payload, qgis_root)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert foreign.read_bytes() == b"user-owned temporary file"
+        assert not any(p.exists() for p in owned_files(scripts))
+
+
 def test_moi_profile_deu_xung_dot_thi_bao_loi():
     payload = build_payload_once()
     with tempfile.TemporaryDirectory() as tmp:
