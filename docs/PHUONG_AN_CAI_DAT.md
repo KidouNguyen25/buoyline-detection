@@ -5,12 +5,12 @@ Bộ cài chọn phương án an toàn đầu tiên phù hợp và ghi kết qu�
 phương án nào bỏ qua kiểm tra `qgis.core`, `numpy` và `cv2`.
 
 1. QGIS đã đủ thư viện: xác nhận và cài thuật toán ngay.
-2. Thiếu `cv2`: cài từ wheel OpenCV đi kèm EXE, không cần Internet.
-3. Pip QGIS cũ không nhận `--find-links`: cài trực tiếp wheel OpenCV đi kèm.
+2. Thiếu `cv2`: cài gói nhị phân từ PyPI nếu không có wheelhouse cục bộ.
+3. Pip QGIS cũ không nhận `--find-links`: thử cài trực tiếp từ PyPI.
 4. Pip QGIS bị thiếu: chạy `ensurepip --upgrade` rồi kiểm tra lại.
-5. Wheel được trích vào thư mục tạm của EXE: dùng làm nguồn ưu tiên.
-6. Chạy lại script đã cài: dùng thư mục `installer\wheelhouse` cạnh script.
-7. Chạy script bảo trì thủ công: dùng wheel cạnh `preflight.ps1`.
+5. Có wheelhouse được cung cấp riêng: ưu tiên dùng wheel tương thích từ wheelhouse.
+6. Chạy lại script đã cài: dùng thư mục `installer\wheelhouse` cạnh script nếu tồn tại.
+7. Chạy script bảo trì thủ công: dùng wheel cạnh `preflight.ps1` nếu được cung cấp.
 8. QGIS 3 LTR trong `C:\Program Files`: tự dò launcher `python-qgis-ltr.bat`.
 9. QGIS 3 thường trong `C:\Program Files`: tự dò launcher `python-qgis.bat`.
 10. QGIS 4 trong `C:\Program Files`: tự dò launcher tương ứng.

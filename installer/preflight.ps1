@@ -53,28 +53,51 @@ function Find-QgisPython([string[]]$Roots) {
 }
 
 function Invoke-QgisPython([string]$Python, [string[]]$Arguments) {
-    $outFile = [System.IO.Path]::GetTempFileName()
-    $errFile = [System.IO.Path]::GetTempFileName()
-    $previous = $ErrorActionPreference
     $code = -1
+    $stdout = ''
+    $stderr = ''
     try {
-        # Khong dung 2>&1 voi tep .bat: PowerShell 5.1 bien tung dong stderr thanh
-        # ErrorRecord va bao that bai ngay ca khi ma tra ve la 0.
-        $ErrorActionPreference = 'Continue'
-        $process = Start-Process -FilePath $Python -ArgumentList $Arguments `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $quotedArguments = @(
+            $Arguments | ForEach-Object {
+                $value = [string]$_
+                if ($value -match '[\s"]') {
+                    '"' + $value.Replace('"', '\"') + '"'
+                } else {
+                    $value
+                }
+            }
+        ) -join ' '
+
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        if ([System.IO.Path]::GetExtension($Python) -match '^\.(bat|cmd)$') {
+            # QGIS launchers are batch files; run them through cmd.exe explicitly.
+            $startInfo.FileName = $env:ComSpec
+            $startInfo.Arguments = '/d /c call "' + $Python + '" ' + $quotedArguments
+        } else {
+            $startInfo.FileName = $Python
+            $startInfo.Arguments = $quotedArguments
+        }
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $startInfo
+        if (-not $process.Start()) {
+            throw "Could not start QGIS Python: $Python"
+        }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
         $code = $process.ExitCode
+        $process.Dispose()
     } catch {
         $code = -1
-        [System.IO.File]::AppendAllText($errFile, $_.Exception.Message + [Environment]::NewLine)
-    } finally {
-        $ErrorActionPreference = $previous
+        $stderr = ($stderr + [Environment]::NewLine + $_.Exception.Message).Trim()
     }
-
-    $stdout = Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue
-    $stderr = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
     return [PSCustomObject]@{ Code = $code; Stdout = $stdout; Stderr = $stderr }
 }
 

@@ -1,0 +1,56 @@
+const
+  QgisRunningMessage = 'Close all QGIS windows before installing or uninstalling the buoy detection algorithm.';
+  InstallerLogsHint = 'Detailed installer logs are stored under the application installer\logs directory.';
+
+var
+  PreflightOutput: String;
+  PreflightLogPath: String;
+
+procedure CapturePreflightOutput(const S: String; const Error, FirstLine: Boolean);
+begin
+  if Error then
+    PreflightOutput := PreflightOutput + 'ERROR: ' + S + #13#10
+  else
+    PreflightOutput := PreflightOutput + S + #13#10;
+end;
+
+function IsQgisRunning: Boolean;
+var
+  ResultCode: Integer;
+  Started: Boolean;
+begin
+  Started := Exec(
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "if (Get-Process -Name qgis,qgis-bin,qgis-ltr-bin -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  Result := (not Started) or (ResultCode <> 0);
+end;
+
+function RunPreflight: Integer;
+var
+  ResultCode: Integer;
+  Started: Boolean;
+begin
+  PreflightOutput := '';
+  PreflightLogPath := ExpandConstant('{app}\installer\logs\preflight.log');
+  ForceDirectories(ExtractFileDir(PreflightLogPath));
+  ExtractTemporaryFile('preflight.ps1');
+
+  Started := ExecAndLogOutput(
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+      ExpandConstant('{tmp}\preflight.ps1') + '" -LogPath "' + PreflightLogPath + '"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode,
+    @CapturePreflightOutput
+  );
+  if not Started then
+    ResultCode := -1;
+  Result := ResultCode;
+end;

@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Build outputs and installer staging
+build/
+dist/
+installer/build/
+installer/output/
+*.exe
+*.whl
+*.log
+*.tmp
+*.dpqtmp
+
+# Local GIS data and generated outputs
+data/
+outputs/
+artifacts/
+*.qgz
+*.qgs~
+*.gpkg-shm
+*.gpkg-wal
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

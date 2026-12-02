@@ -134,6 +134,7 @@ if args[:3] == ['-m', 'pip', 'install']:
     raise SystemExit(0)
 env = os.environ.copy()
 env['PYTHONPATH'] = str(site) + os.pathsep + env.get('PYTHONPATH', '')
+env['PYTHONNOUSERSITE'] = '1'
 raise SystemExit(subprocess.call([sys.executable] + args, env=env))
 """,
         encoding="utf-8",
@@ -388,7 +389,7 @@ def test_cau_hinh_inno_cai_theo_user():
     assert r"{localappdata}\Programs\DayPhaoQGIS" in text
     version = re.search(r'#define\s+AppVersion\s+"([^"]+)"', text).group(1)
     base = re.search(r"OutputBaseFilename=(.+)", text).group(1).strip()
-    assert base.replace("{#AppVersion}", version) == "DayPhao_QGIS_Setup_v1.0.1", base
+    assert base.replace("{#AppVersion}", version) == "DayPhao_QGIS_Setup_v1.0.2", base
     assert "ArchitecturesAllowed=x64compatible" in text
     assert "preflight.ps1" in text
 

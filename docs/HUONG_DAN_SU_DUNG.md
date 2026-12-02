@@ -9,10 +9,10 @@ của QGIS. Toàn bộ xử lý chạy bằng CPU, không dùng mô hình AI và
 - Đã cài QGIS (bản 3.x hoặc 4.x). Bộ cài **không** tự cài QGIS.
 - Python đi kèm QGIS phải có thành phần gốc của QGIS: `qgis.core`, GDAL/osgeo và
   `numpy`. Nếu thiếu, hãy sửa hoặc cài lại QGIS.
-- OpenCV (`cv2`) được đóng gói sẵn trong bộ cài và được cài vào Python của từng
-  QGIS khi còn thiếu; không cần Internet cho trường hợp thông thường. Nếu QGIS
-  còn thiếu cả `numpy`, bộ cài mới dùng PyPI làm phương án dự phòng. Vì QGIS
-  thường nằm trong `C:\Program Files\QGIS ...`, bộ cài sẽ yêu cầu quyền quản trị.
+- OpenCV (`cv2`) và NumPy phải có trong Python của QGIS. Preflight sẽ kiểm tra
+  trước khi cài; nếu thiếu, bộ cài thử wheelhouse cục bộ (nếu được cung cấp), sau đó
+  dùng PyPI. Vì vậy cần Internet khi thiếu thư viện và không có wheelhouse phù hợp.
+  QGIS thường nằm trong `C:\Program Files\QGIS ...`, nên bộ cài sẽ yêu cầu quyền quản trị.
 - Ảnh đầu vào là GeoTIFF. Nếu tệp không có hệ quy chiếu, hãy khai báo CRS trong
   hộp thoại thuật toán.
 
@@ -66,7 +66,7 @@ Thông báo lỗi và nội dung log của bộ cài được ghi bằng tiếng
 |---|---|
 | Bộ cài báo "Hãy đóng QGIS" | Đóng hết cửa sổ QGIS rồi chạy lại. |
 | Bộ cài báo thiếu `numpy` hoặc `qgis.core` | Đây là thành phần của QGIS, không phải của Dây phao. Sửa hoặc cài lại QGIS rồi chạy lại EXE. |
-| Bộ cài không cài được thư viện | `cv2` phải được cài từ wheel đóng gói mà không cần Internet. Nếu QGIS còn thiếu `numpy`, kiểm tra Internet, proxy/firewall và chạy EXE bằng quyền quản trị. |
+| Bộ cài không cài được thư viện | Kiểm tra Internet, proxy/firewall hoặc cung cấp wheelhouse phù hợp; chạy EXE bằng quyền quản trị rồi thử lại. |
 | Bộ cài báo không tìm thấy profile QGIS | Mở QGIS một lần, đóng lại, chạy lại bộ cài. |
 | Không thấy thuật toán trong Toolbox | Khởi động lại QGIS. Kiểm tra `Processing ▸ Toolbox ▸ Scripts`. |
 | Bộ cài bỏ qua một profile | Profile đó có tệp trùng tên nhưng khác nội dung; bộ cài không ghi đè. Xóa hoặc đổi tên tệp đó rồi chạy lại. |

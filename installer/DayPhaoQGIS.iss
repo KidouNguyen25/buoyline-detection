@@ -77,16 +77,14 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}\payload"; Flags: recursesubdirs creat
 Source: "install_profiles.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "uninstall_profiles.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "preflight.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
-Source: "wheelhouse\opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl"; DestDir: "{app}\installer\wheelhouse"; Flags: ignoreversion
 ; dontcopy: ban sao nay chi de PrepareToInstall trich ra som, truoc buoc cai tep.
 Source: "preflight.ps1"; Flags: dontcopy
-Source: "wheelhouse\opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl"; Flags: dontcopy
 Source: "install_profiles.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\buoy_line_detector_v11.py"; Flags: dontcopy
 Source: "{#PayloadDir}\dayphao-v11-install-manifest.json"; Flags: dontcopy
 Source: "{#PayloadDir}\_private\buoy_line_detector_v8.py.txt"; DestName: "buoy_line_detector_v8.py.txt"; Flags: dontcopy
 Source: "{#PayloadDir}\_private\buoy_line_detector_algorithm_ver3.py.txt"; DestName: "buoy_line_detector_algorithm_ver3.py.txt"; Flags: dontcopy
-Source: "HUONG_DAN_SU_DUNG.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "..\docs\HUONG_DAN_SU_DUNG.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 ; qgis_root.txt do buoc sau cai dat tao ra nen Inno khong tu xoa duoc.
 [UninstallDelete]
@@ -323,6 +321,8 @@ var
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then begin
+    if IsQgisRunning then
+      RaiseException(QgisRunningMessage);
     ResultCode := RunChecked(
       ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\installer\uninstall_profiles.ps1') +

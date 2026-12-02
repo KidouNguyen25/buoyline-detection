@@ -28,13 +28,9 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 
 V11_SOURCE = REPO / "scripts" / "processing" / "buoy_line_detector_v11.py"
-V8_SOURCE = REPO / "scripts" / "processing" / "buoy_line_detector_v8.py"
-V3_SOURCE = (
-    REPO
-    / "Archive_Buoy_Report_Package_v4"
-    / "06_QGIS_Algorithm_and_Reproduction_Code"
-    / "buoy_line_detector_algorithm_ver3.py"
-)
+PRIVATE_SOURCE_DIR = REPO / "scripts" / "processing" / "_dayphao_v11_private"
+V8_SOURCE = PRIVATE_SOURCE_DIR / "buoy_line_detector_v8.py.txt"
+V3_SOURCE = PRIVATE_SOURCE_DIR / "buoy_line_detector_algorithm_ver3.py.txt"
 
 PRIVATE_DIR = "_dayphao_v11_private"
 V8_PRIVATE = "buoy_line_detector_v8.py.txt"
@@ -150,19 +146,29 @@ def replace_once(text: str, pattern: str, replacement: str, label: str, flags=re
 
 
 def use_source_file_loader(text: str, variable: str, label: str) -> str:
-    """spec_from_file_location khong nap duoc .py.txt; dung SourceFileLoader."""
-    text = replace_once(
-        text,
-        r"import importlib\.util",
-        "import importlib.machinery\nimport importlib.util",
-        f"{label}: import loader",
-        flags=0,
-    )
+    """Ensure .py.txt helpers are loaded with SourceFileLoader.
+
+    Source snapshots may already contain the corrected loader. Keep the
+    transformation idempotent so rebuilding a refactored source does not fail.
+    """
+    loader_expression = f"str({variable})"
+    if "SourceFileLoader" in text and loader_expression in text:
+        return text
+
+    if "import importlib.machinery" not in text:
+        text = replace_once(
+            text,
+            r"import importlib\.util",
+            "import importlib.machinery\nimport importlib.util",
+            f"{label}: import loader",
+            flags=0,
+        )
+
     return replace_once(
         text,
-        rf"spec = importlib\.util\.spec_from_file_location\(module_name, str\({re.escape(variable)}\)\)",
+        rf"spec = importlib\.util\.spec_from_file_location\(module_name, {re.escape(loader_expression)}\)",
         (
-            f"loader = importlib.machinery.SourceFileLoader(module_name, str({variable}))\n"
+            f"loader = importlib.machinery.SourceFileLoader(module_name, {loader_expression})\n"
             "    spec = importlib.util.spec_from_loader(module_name, loader)"
         ),
         f"{label}: loader tu duong dan",
@@ -183,18 +189,20 @@ def build_v11() -> str:
 
 def build_v8() -> str:
     text = V8_SOURCE.read_text(encoding="utf-8")
-    text = replace_once(
-        text,
-        r"LEGACY_ENGINE_ENV = .*?\r?\n_ENGINE_CACHE = None",
-        V8_ENGINE_CONSTANTS,
-        "v8: hang so engine",
-    )
-    text = replace_once(
-        text,
-        r"def _resolve_engine_path\(\) -> Path:\r?\n.*?\r?\n\r?\ndef _load_engine",
-        V8_RESOLVE_ENGINE,
-        "v8: _resolve_engine_path",
-    )
+    if "LEGACY_ENGINE_NAME =" not in text or "VALIDATION_STATUS =" not in text:
+        text = replace_once(
+            text,
+            r"LEGACY_ENGINE_ENV = .*?\r?\n_ENGINE_CACHE = None",
+            V8_ENGINE_CONSTANTS,
+            "v8: hang so engine",
+        )
+    if "candidate = Path(__file__).resolve().with_name(LEGACY_ENGINE_NAME)" not in text:
+        text = replace_once(
+            text,
+            r"def _resolve_engine_path\(\) -> Path:\r?\n.*?\r?\n\r?\ndef _load_engine",
+            V8_RESOLVE_ENGINE,
+            "v8: _resolve_engine_path",
+        )
     return use_source_file_loader(text, "engine_path", "v8")
 
 

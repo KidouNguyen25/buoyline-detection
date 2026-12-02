@@ -9,6 +9,13 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
+
+
+try:
+    import qgis  # noqa: F401
+except ImportError:
+    pytest.skip("QGIS Python runtime is not installed in this environment.", allow_module_level=True)
 
 
 MODULE_PATH = (

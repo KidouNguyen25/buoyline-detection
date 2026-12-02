@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 DAYPHAO_ISS = ROOT / "installer" / "DayPhaoQGIS.iss"
@@ -33,6 +35,8 @@ def test_dayphao_profile_install_is_preinstall_and_extracts_all_inputs():
 
 
 def test_spot6_post_install_failure_exits_nonzero_and_cleans_registration():
+    if not SPOT6_ISS.is_file():
+        pytest.skip("SPOT6 installer is maintained in a separate repository.")
     source = SPOT6_ISS.read_text(encoding="utf-8")
     assert "PostInstallFailed" in source
     assert "DeinitializeSetup" in source
@@ -58,7 +62,7 @@ def test_dayphao_qgis_root_is_validated_and_normalized():
 
 def test_dayphao_preflight_installs_missing_python_packages_from_internet():
     preflight = (ROOT / "installer" / "preflight.ps1").read_text(encoding="utf-8")
-    guide = (ROOT / "installer" / "HUONG_DAN_SU_DUNG.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "HUONG_DAN_SU_DUNG.md").read_text(encoding="utf-8")
     assert "python-qgis" in preflight
     assert "--only-binary=:all:" in preflight
     assert "opencv-python-headless" in preflight
@@ -89,7 +93,10 @@ def test_dayphao_error_and_log_sources_are_ascii_english():
 
 
 def test_both_installers_have_pe_version_metadata():
-    for path in (DAYPHAO_ISS, SPOT6_ISS):
+    paths = [DAYPHAO_ISS]
+    if SPOT6_ISS.is_file():
+        paths.append(SPOT6_ISS)
+    for path in paths:
         source = path.read_text(encoding="utf-8")
         for key in (
             "VersionInfoVersion",
@@ -111,6 +118,12 @@ def test_dayphao_persists_unicode_qgis_root_without_ansi_loss():
     assert "RegWriteStringValue" in source
     assert "RegQueryStringValue" in source
     assert "QgisRoot" in source
+
+
+def test_make_setup_has_no_machine_specific_tool_paths():
+    source = (ROOT / "installer" / "make_setup.ps1").read_text(encoding="utf-8")
+    assert r"D:\01_Projects\GIS_QGIS\SPOT6CageDetection" not in source
+    assert r"D:\06_Tools\Miniconda3" not in source
 
 
 def test_dayphao_registry_root_is_removed_by_uninstaller():

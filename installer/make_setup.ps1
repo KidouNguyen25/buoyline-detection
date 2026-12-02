@@ -16,7 +16,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-$repo = Split-Path $here -Parent
 $payload = Join-Path $here 'build\payload'
 if (-not $OutputDir) { $OutputDir = Join-Path $here 'build\installer' }
 
@@ -35,17 +34,16 @@ function Get-Sha256([string]$Path) {
 }
 
 if (-not $Python) {
-    foreach ($candidate in @('D:\06_Tools\Miniconda3\python.exe', 'python.exe', 'python')) {
-        $command = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($command) { $Python = $command.Source; break }
-    }
+    $pythonCommand = Get-Command python.exe, python -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandType -eq 'Application' } |
+        Select-Object -First 1
+    if ($pythonCommand) { $Python = $pythonCommand.Source }
 }
 if (-not $Python) { throw 'Không tìm thấy Python để chạy build_payload.py.' }
 
 if (-not $InnoCompiler) {
     $known = @(
         (Join-Path $here 'toolchain\InnoSetup-6.7.3\ISCC.exe'),
-        'D:\01_Projects\GIS_QGIS\SPOT6CageDetection\installer\toolchain\InnoSetup-6.7.3\ISCC.exe',
         (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
         (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
     )
