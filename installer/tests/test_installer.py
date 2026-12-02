@@ -394,6 +394,50 @@ def test_cau_hinh_inno_cai_theo_user():
     assert "preflight.ps1" in text
 
 
+def test_inno_sources_and_includes_resolve_against_built_payload():
+    """Check actual compiler inputs, not just expected strings in the ISS."""
+    payload = build_payload_once()
+    source = ISS.read_text(encoding="utf-8-sig")
+    defines = dict(re.findall(r'^#define\s+(\w+)\s+"([^"]+)"', source, re.M))
+    assert defines["PayloadDir"] == r"build\payload"
+    files_section = source.split("[Files]", 1)[1].split("\n[", 1)[0]
+    sources = re.findall(r'^\s*Source:\s*"([^"]+)"', files_section, re.M)
+    assert sources
+    for relative in sources:
+        if relative.startswith("{#PayloadDir}\\"):
+            base = payload
+            relative = relative[len("{#PayloadDir}\\"):]
+        else:
+            base = ISS.parent
+        assert "{#" not in relative, relative
+        relative = relative.replace("\\", "/")
+        if relative == "*":
+            assert any(p.is_file() for p in base.rglob("*"))
+        else:
+            assert (base / relative).is_file(), relative
+    includes = re.findall(r'^\s*#include\s+"([^"]+)"', source, re.M)
+    assert includes
+    for relative in includes:
+        assert (ISS.parent / relative.replace("\\", "/")).is_file(), relative
+
+
+def test_payload_manifest_matches_all_packaged_files():
+    payload = build_payload_once()
+    manifest = json.loads((payload / MARKER).read_text(encoding="utf-8"))
+    # Manifest keys describe installed paths, not staging paths.
+    expected = {
+        name.replace(PRIVATE_DIR + "/", "_private/", 1)
+        if name.startswith(PRIVATE_DIR + "/") else name: digest
+        for name, digest in manifest["files"].items()
+    }
+    actual = {
+        p.relative_to(payload).as_posix(): sha256(p)
+        for p in payload.rglob("*")
+        if p.is_file() and p != payload / MARKER
+    }
+    assert actual == expected
+
+
 if __name__ == "__main__":
     failures = 0
     for key, fn in sorted(globals().items()):
