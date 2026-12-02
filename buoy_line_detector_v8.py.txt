@@ -1,0 +1,2181 @@
+# -*- coding: utf-8 -*-
+"""QGIS Processing algorithm for raster-evidenced, parallel buoy rows.
+
+The image candidate detector is inherited from the locally preserved v3 engine.
+This v8 algorithm replaces its track geometry stage with:
+
+* a raster Hough estimator for the visible long buoy-row structure;
+* guide, robust OBB, and legacy-track fallbacks with explicit audit fields;
+* complete re-tracking of cluster points along that long edge;
+* strong-Hough local angle refinement without an OBB agreement gate;
+* adaptive residual fitting (capped at 6 px) for strongly evidenced rows;
+* robust straight-line fitting and perpendicular point snapping;
+* optional guide-line direction and nearest-cluster selection;
+* deterministic removal of proper line crossings;
+* affine GDAL pixel/map conversion instead of extent interpolation.
+
+Confidence fields are ranking proxies, not measured accuracy.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from qgis.PyQt.QtCore import QVariant
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsDistanceArea,
+    QgsFeature,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
+    QgsLineSymbol,
+    QgsMarkerSymbol,
+    QgsPointXY,
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingException,
+    QgsProcessingLayerPostProcessorInterface,
+    QgsProcessingOutputNumber,
+    QgsProcessingOutputString,
+    QgsProcessingParameterBoolean,
+    QgsProcessingParameterCrs,
+    QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterNumber,
+    QgsProcessingParameterRasterLayer,
+    QgsSingleSymbolRenderer,
+    QgsWkbTypes,
+)
+
+
+LEGACY_ENGINE_NAME = "buoy_line_detector_algorithm_ver3.py.txt"
+VALIDATION_STATUS = "UNVERIFIED_WITHOUT_REFERENCE_LABELS"
+_ENGINE_CACHE = None
+
+
+def _clean_source_path(source: str) -> str:
+    return str(source or "").split("|", 1)[0]
+
+
+def _angle_delta(first: float, second: float) -> float:
+    """Smallest unsigned difference between unoriented angles, in degrees."""
+    return abs(((float(first) - float(second) + 90.0) % 180.0) - 90.0)
+
+
+def _shared_angle(angles_and_weights: Sequence[Tuple[float, float]]) -> float:
+    """Weighted circular mean for directions modulo 180 degrees."""
+    if not angles_and_weights:
+        return 0.0
+    sx = 0.0
+    sy = 0.0
+    for angle, weight in angles_and_weights:
+        radians = math.radians(2.0 * float(angle))
+        w = max(float(weight), 0.0)
+        sx += w * math.cos(radians)
+        sy += w * math.sin(radians)
+    if abs(sx) + abs(sy) <= 1.0e-12:
+        return float(angles_and_weights[0][0]) % 180.0
+    return (0.5 * math.degrees(math.atan2(sy, sx))) % 180.0
+
+
+def _project_xy(x: float, y: float, angle_deg: float) -> Tuple[float, float]:
+    radians = math.radians(float(angle_deg))
+    ux = math.cos(radians)
+    uy = math.sin(radians)
+    return x * ux + y * uy, -x * uy + y * ux
+
+
+def _unproject_uv(along: float, across: float, angle_deg: float) -> Tuple[float, float]:
+    radians = math.radians(float(angle_deg))
+    ux = math.cos(radians)
+    uy = math.sin(radians)
+    return along * ux - across * uy, along * uy + across * ux
+
+
+def _quantile(values: Sequence[float], fraction: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return 0.0
+    position = min(max(float(fraction), 0.0), 1.0) * (len(ordered) - 1)
+    low = int(math.floor(position))
+    high = int(math.ceil(position))
+    if low == high:
+        return ordered[low]
+    weight = position - low
+    return ordered[low] * (1.0 - weight) + ordered[high] * weight
+
+
+def _median(values: Sequence[float]) -> float:
+    return _quantile(values, 0.5)
+
+
+def _proper_cross(
+    first_start: Tuple[float, float],
+    first_end: Tuple[float, float],
+    second_start: Tuple[float, float],
+    second_end: Tuple[float, float],
+    tolerance: float = 1.0e-7,
+) -> bool:
+    """True only for an interior segment crossing, not touching/collinear overlap."""
+
+    def orient(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = orient(first_start, first_end, second_start)
+    o2 = orient(first_start, first_end, second_end)
+    o3 = orient(second_start, second_end, first_start)
+    o4 = orient(second_start, second_end, first_end)
+    if any(abs(value) <= tolerance for value in (o1, o2, o3, o4)):
+        return False
+    return (o1 > 0.0) != (o2 > 0.0) and (o3 > 0.0) != (o4 > 0.0)
+
+
+def _resolve_engine_path() -> Path:
+    """Engine v3 nội bộ nằm cạnh chính helper này."""
+    candidate = Path(__file__).resolve().with_name(LEGACY_ENGINE_NAME)
+    if candidate.is_file():
+        return candidate
+    raise QgsProcessingException(
+        "Không tìm thấy engine nội bộ v3 của gói Dây phao. "
+        "Hãy cài lại bằng bộ cài Dây phao QGIS."
+    )
+
+
+def _load_engine():
+    global _ENGINE_CACHE
+    if _ENGINE_CACHE is not None:
+        return _ENGINE_CACHE
+    engine_path = _resolve_engine_path()
+    module_name = "buoy_line_detector_v3_engine_for_v8"
+    loader = importlib.machinery.SourceFileLoader(module_name, str(engine_path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
+    if spec is None or spec.loader is None:
+        raise QgsProcessingException(f"Không thể nạp engine: {engine_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    _ENGINE_CACHE = module
+    return module
+
+
+def _pixel_to_map(
+    geotransform: Sequence[float], x_pixel: float, y_pixel: float
+) -> Tuple[float, float]:
+    """Convert a pixel-center coordinate to map coordinates."""
+    px = float(x_pixel) + 0.5
+    py = float(y_pixel) + 0.5
+    return (
+        geotransform[0] + px * geotransform[1] + py * geotransform[2],
+        geotransform[3] + px * geotransform[4] + py * geotransform[5],
+    )
+
+
+def _map_to_pixel(
+    geotransform: Sequence[float], x_map: float, y_map: float
+) -> Tuple[float, float]:
+    """Inverse affine transform, returned in pixel-center coordinates."""
+    a = float(geotransform[1])
+    b = float(geotransform[2])
+    d = float(geotransform[4])
+    e = float(geotransform[5])
+    determinant = a * e - b * d
+    if abs(determinant) <= 1.0e-20:
+        raise QgsProcessingException("GeoTransform của raster không khả nghịch.")
+    dx = float(x_map) - float(geotransform[0])
+    dy = float(y_map) - float(geotransform[3])
+    px_corner = (e * dx - b * dy) / determinant
+    py_corner = (-d * dx + a * dy) / determinant
+    return px_corner - 0.5, py_corner - 0.5
+
+
+def _raster_affine(path: str) -> Tuple[Tuple[float, ...], object]:
+    try:
+        from osgeo import gdal
+    except Exception as exc:
+        raise QgsProcessingException("QGIS Python thiếu GDAL/osgeo.") from exc
+    dataset = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if dataset is None:
+        raise QgsProcessingException(f"Không mở được raster: {path}")
+    geotransform = tuple(float(value) for value in dataset.GetGeoTransform())
+    if (
+        len(geotransform) != 6
+        or abs(geotransform[1]) + abs(geotransform[2]) <= 1.0e-20
+        or abs(geotransform[4]) + abs(geotransform[5]) <= 1.0e-20
+    ):
+        raise QgsProcessingException("Raster thiếu GeoTransform hợp lệ.")
+    return geotransform, dataset
+
+
+def _guide_from_source(
+    guide_source,
+    raster_crs,
+    context,
+    geotransform: Sequence[float],
+) -> Optional[Dict[str, object]]:
+    if guide_source is None:
+        return None
+    geometry = None
+    for feature in guide_source.getFeatures():
+        if feature.hasGeometry() and not feature.geometry().isEmpty():
+            geometry = QgsGeometry(feature.geometry())
+            break
+    if geometry is None:
+        return None
+    guide_crs = guide_source.sourceCrs()
+    if guide_crs.isValid() and raster_crs.isValid() and guide_crs != raster_crs:
+        transformer = QgsCoordinateTransform(
+            guide_crs, raster_crs, context.transformContext()
+        )
+        geometry.transform(transformer)
+    vertices = [QgsPointXY(vertex) for vertex in geometry.vertices()]
+    if len(vertices) < 2:
+        raise QgsProcessingException("Guide line phải có ít nhất hai đỉnh.")
+    first = vertices[0]
+    last = vertices[-1]
+    start_px = _map_to_pixel(geotransform, first.x(), first.y())
+    end_px = _map_to_pixel(geotransform, last.x(), last.y())
+    dx = end_px[0] - start_px[0]
+    dy = end_px[1] - start_px[1]
+    if math.hypot(dx, dy) < 2.0:
+        raise QgsProcessingException("Guide line quá ngắn (dưới 2 pixel).")
+    return {
+        "angle": math.degrees(math.atan2(dy, dx)) % 180.0,
+        "midpoint": (
+            0.5 * (start_px[0] + end_px[0]),
+            0.5 * (start_px[1] + end_px[1]),
+        ),
+    }
+
+
+def _bbox_distance(
+    point: Tuple[float, float], bbox: Sequence[float]
+) -> float:
+    x, y = point
+    min_x, min_y, max_x, max_y = [float(value) for value in bbox]
+    dx = max(min_x - x, 0.0, x - max_x)
+    dy = max(min_y - y, 0.0, y - max_y)
+    return math.hypot(dx, dy)
+
+
+def _select_guide_cluster(result, guide: Optional[Dict[str, object]]) -> Optional[int]:
+    if guide is None:
+        return None
+    summaries = list(result.clusters)
+    if not summaries:
+        raise QgsProcessingException("Không có cụm phao nào để ghép với guide line.")
+    midpoint = guide["midpoint"]
+    selected = min(
+        summaries,
+        key=lambda summary: (
+            _bbox_distance(midpoint, summary.bbox_px),
+            -int(summary.point_count),
+        ),
+    )
+    return int(selected.cluster_id)
+
+
+def _oriented_rectangle_metrics(
+    points: Sequence[object],
+    angle_deg: float,
+    trim_fraction: float,
+) -> Tuple[float, float, float]:
+    """Return robust area and side spans of a rectangle at ``angle_deg``.
+
+    Independent low/high quantiles make the footprint insensitive to a small
+    number of bright boat/shore candidates.  The rectangle orientation is
+    modulo 90 degrees; the caller decides which side is the long edge.
+    """
+    projected = [
+        _project_xy(float(point.x), float(point.y), angle_deg) for point in points
+    ]
+    if not projected:
+        return float("inf"), 0.0, 0.0
+    along = [item[0] for item in projected]
+    across = [item[1] for item in projected]
+    trim = min(max(float(trim_fraction), 0.0), 0.20)
+    along_span = max(
+        0.0, _quantile(along, 1.0 - trim) - _quantile(along, trim)
+    )
+    across_span = max(
+        0.0, _quantile(across, 1.0 - trim) - _quantile(across, trim)
+    )
+    return along_span * across_span, along_span, across_span
+
+
+def _robust_long_edge_angle(
+    points: Sequence[object],
+    trim_fraction: float = 0.02,
+    coarse_step_degrees: float = 1.0,
+    fine_step_degrees: float = 0.10,
+) -> Dict[str, float]:
+    """Estimate the long edge of the cluster's robust minimum-area rectangle.
+
+    This deliberately does not use PCA.  PCA follows variance and can rotate
+    toward a diagonal for L-shaped, unevenly sampled, or partially missing
+    cage footprints.  A minimum-area rectangle has explicit sides, so choosing
+    its longer side matches the physical long edge requested by the workflow.
+    """
+    if len(points) < 3:
+        return {
+            "angle": 0.0,
+            "aspect_ratio": 1.0,
+            "long_span": 0.0,
+            "short_span": 0.0,
+            "area": 0.0,
+        }
+
+    coarse_step = max(float(coarse_step_degrees), 0.10)
+    fine_step = max(float(fine_step_degrees), 0.02)
+
+    def evaluate(base_angle: float) -> Tuple[float, float, float, float]:
+        base = float(base_angle) % 90.0
+        area, along_span, across_span = _oriented_rectangle_metrics(
+            points, base, trim_fraction
+        )
+        return area, base, along_span, across_span
+
+    coarse: List[Tuple[float, float, float, float]] = []
+    count = max(1, int(math.ceil(90.0 / coarse_step)))
+    for index in range(count):
+        coarse.append(evaluate(index * coarse_step))
+    best = min(coarse, key=lambda item: (item[0], item[1]))
+
+    fine: List[Tuple[float, float, float, float]] = [best]
+    radius = max(1.5 * coarse_step, fine_step)
+    steps = int(math.ceil(2.0 * radius / fine_step))
+    for index in range(steps + 1):
+        delta = -radius + index * fine_step
+        fine.append(evaluate(best[1] + delta))
+    area, base, along_span, across_span = min(
+        fine, key=lambda item: (item[0], item[1])
+    )
+
+    if along_span >= across_span:
+        long_angle = base % 180.0
+        long_span, short_span = along_span, across_span
+    else:
+        long_angle = (base + 90.0) % 180.0
+        long_span, short_span = across_span, along_span
+    return {
+        "angle": float(long_angle),
+        "aspect_ratio": float(long_span / max(short_span, 1.0e-9)),
+        "long_span": float(long_span),
+        "short_span": float(short_span),
+        "area": float(area),
+    }
+
+
+def _hough_angle_mode(
+    angles_and_weights: Sequence[Tuple[float, float]],
+    bin_width_degrees: float = 0.5,
+    smoothing_degrees: float = 2.5,
+) -> Dict[str, float]:
+    """Return the dominant unoriented Hough mode and auditable peak metrics."""
+    valid = [
+        (float(angle) % 180.0, max(float(weight), 0.0))
+        for angle, weight in angles_and_weights
+        if math.isfinite(float(angle)) and float(weight) > 0.0
+    ]
+    if not valid:
+        return {
+            "angle": 0.0,
+            "support": 0.0,
+            "dominance": 0.0,
+            "local_count": 0.0,
+            "total_count": 0.0,
+        }
+
+    bin_width = min(max(float(bin_width_degrees), 0.10), 5.0)
+    bin_count = max(36, int(round(180.0 / bin_width)))
+    bin_width = 180.0 / bin_count
+    histogram = [0.0] * bin_count
+    for angle, weight in valid:
+        index = int(math.floor(angle / bin_width)) % bin_count
+        histogram[index] += weight
+
+    sigma_bins = max(float(smoothing_degrees) / bin_width, 0.5)
+    radius = max(1, int(math.ceil(3.0 * sigma_bins)))
+    kernel = [
+        math.exp(-0.5 * (offset / sigma_bins) ** 2)
+        for offset in range(-radius, radius + 1)
+    ]
+    smoothed = []
+    for index in range(bin_count):
+        smoothed.append(
+            sum(
+                kernel[offset + radius]
+                * histogram[(index + offset) % bin_count]
+                for offset in range(-radius, radius + 1)
+            )
+        )
+    peak_index = max(range(bin_count), key=lambda index: smoothed[index])
+    peak_angle = (peak_index + 0.5) * bin_width
+
+    local = [
+        (angle, weight)
+        for angle, weight in valid
+        if _angle_delta(angle, peak_angle) <= 4.0
+    ]
+    refined = _shared_angle(local) if local else peak_angle
+    total_weight = sum(weight for _, weight in valid)
+    local_weight = sum(weight for _, weight in local)
+
+    excluded = max(1, int(math.ceil(12.0 / bin_width)))
+    second_peak = max(
+        (
+            value
+            for index, value in enumerate(smoothed)
+            if min(
+                (index - peak_index) % bin_count,
+                (peak_index - index) % bin_count,
+            )
+            > excluded
+        ),
+        default=0.0,
+    )
+    peak_value = max(smoothed[peak_index], 1.0e-12)
+    dominance = max(0.0, min(1.0, 1.0 - second_peak / peak_value))
+    return {
+        "angle": float(refined % 180.0),
+        "support": float(local_weight / max(total_weight, 1.0e-12)),
+        "dominance": float(dominance),
+        "local_count": float(len(local)),
+        "total_count": float(len(valid)),
+    }
+
+
+def _qualified_track_support(
+    points: Sequence[object],
+    angle_deg: float,
+    row_tolerance_px: float,
+    max_gap_px: float,
+    min_points: int,
+    min_length_px: float,
+) -> Tuple[float, int]:
+    tracks = _build_parallel_tracks(
+        points,
+        angle_deg=angle_deg,
+        row_tolerance_px=row_tolerance_px,
+        max_gap_px=max_gap_px,
+        min_points=min_points,
+    )
+    supported = 0
+    qualified = 0
+    for track in tracks:
+        along = [
+            _project_xy(point.x, point.y, angle_deg)[0] for point in track
+        ]
+        if (
+            len(track) >= int(min_points)
+            and max(along, default=0.0) - min(along, default=0.0)
+            >= float(min_length_px)
+        ):
+            supported += len(track)
+            qualified += 1
+    return supported / max(len(points), 1), qualified
+
+
+def _refine_image_angle_with_points(
+    points: Sequence[object],
+    image_angle_deg: float,
+    row_tolerance_px: float,
+    max_gap_px: float,
+    min_points: int,
+    min_length_px: float,
+    search_degrees: float = 2.5,
+    step_degrees: float = 0.10,
+) -> Tuple[float, float, int]:
+    """Refine a raster angle locally by observed-row reconstruction.
+
+    Hough remains the primary source.  The narrow search only removes the
+    sub-degree/low-degree bias introduced by dotted edges and resampling.
+    """
+    best_angle = float(image_angle_deg) % 180.0
+    best_key = None
+    best_support = 0.0
+    best_count = 0
+    steps = max(1, int(round(2.0 * search_degrees / step_degrees)))
+    for index in range(steps + 1):
+        delta = -float(search_degrees) + index * float(step_degrees)
+        angle = (float(image_angle_deg) + delta) % 180.0
+        tracks = _build_parallel_tracks(
+            points,
+            angle_deg=angle,
+            row_tolerance_px=row_tolerance_px,
+            max_gap_px=max_gap_px,
+            min_points=min_points,
+        )
+        supported = 0
+        lengths: List[float] = []
+        for track in tracks:
+            along = [
+                _project_xy(point.x, point.y, angle)[0] for point in track
+            ]
+            length = max(along, default=0.0) - min(along, default=0.0)
+            if len(track) >= int(min_points) and length >= float(min_length_px):
+                supported += len(track)
+                lengths.append(float(length))
+        total_length = sum(lengths)
+        q75_length = _quantile(lengths, 0.75)
+        # Prefer maximum point support, then long coherent rows, then the
+        # smallest departure from independent raster evidence.
+        key = (
+            supported,
+            total_length,
+            q75_length,
+            -len(lengths),
+            -abs(delta),
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_angle = angle
+            best_support = supported / max(len(points), 1)
+            best_count = len(lengths)
+    return float(best_angle), float(best_support), int(best_count)
+
+
+def _strong_raster_evidence(
+    estimate: Dict[str, float],
+    point_count: int,
+    min_length_px: float,
+    require_point_rows: bool = False,
+) -> bool:
+    """Return True only for large clusters with independently strong rows.
+
+    C1 in image 2 is intentionally covered by this evidence path even though
+    its clipped footprint disagrees with the visible row family.  Requiring
+    hundreds of candidates and many Hough segments prevents small boats,
+    shoreline fragments, and watermark pieces from receiving the same trust.
+    """
+    strong = (
+        int(point_count) >= 200
+        and float(estimate.get("confidence", 0.0)) >= 0.85
+        and float(estimate.get("support", 0.0)) >= 0.40
+        and int(estimate.get("segments", 0.0)) >= 12
+        and float(estimate.get("longest_px", 0.0))
+        >= max(120.0, 1.25 * float(min_length_px))
+    )
+    if require_point_rows:
+        strong = (
+            strong
+            and float(
+                estimate.get(
+                    "raw_point_support",
+                    estimate.get("point_support", 0.0),
+                )
+            )
+            >= 0.70
+            and int(
+                estimate.get(
+                    "raw_qualified_tracks",
+                    estimate.get("qualified_tracks", 0.0),
+                )
+            )
+            >= 2
+        )
+    return bool(strong)
+
+
+def _should_refine_raster_angle(
+    estimate: Dict[str, float],
+    point_count: int,
+    footprint_angle: float,
+    min_length_px: float,
+) -> bool:
+    """Allow local refinement for OBB agreement or strong raster evidence."""
+    if float(estimate.get("confidence", 0.0)) <= 0.0:
+        return False
+    return bool(
+        _angle_delta(
+            float(estimate.get("raw_angle", estimate.get("angle", 0.0))),
+            float(footprint_angle),
+        )
+        <= 3.0
+        or _strong_raster_evidence(
+            estimate,
+            point_count=point_count,
+            min_length_px=min_length_px,
+            require_point_rows=True,
+        )
+    )
+
+
+def _effective_residual_limit(
+    requested_px: float,
+    row_tolerance_px: float,
+    direction_source: str,
+    raster: Dict[str, float],
+    point_count: int,
+    min_length_px: float,
+) -> float:
+    """Raise the default fit tolerance toward 6 px only for strong rows."""
+    requested = max(float(requested_px), 0.5)
+    if direction_source != "RASTER_HOUGH" or not _strong_raster_evidence(
+        raster,
+        point_count=point_count,
+        min_length_px=min_length_px,
+        require_point_rows=True,
+    ):
+        return requested
+    adaptive = min(
+        6.0,
+        max(float(row_tolerance_px), 0.5),
+        requested * 1.5,
+    )
+    return float(max(requested, adaptive))
+
+
+def _read_cluster_gray(
+    dataset,
+    points: Sequence[object],
+    cv2,
+    np,
+    margin_px: float,
+    max_window_size: int = 1800,
+):
+    """Read a bounded RGB/gray raster window around one detected cluster."""
+    if dataset is None or not points:
+        return None
+    min_x = max(0, int(math.floor(min(point.x for point in points) - margin_px)))
+    min_y = max(0, int(math.floor(min(point.y for point in points) - margin_px)))
+    max_x = min(
+        int(dataset.RasterXSize),
+        int(math.ceil(max(point.x for point in points) + margin_px + 1.0)),
+    )
+    max_y = min(
+        int(dataset.RasterYSize),
+        int(math.ceil(max(point.y for point in points) + margin_px + 1.0)),
+    )
+    width = max_x - min_x
+    height = max_y - min_y
+    if width < 8 or height < 8:
+        return None
+    scale = min(1.0, float(max_window_size) / max(width, height))
+    buffer_width = max(8, int(round(width * scale)))
+    buffer_height = max(8, int(round(height * scale)))
+    bands = []
+    for band_index in range(1, min(int(dataset.RasterCount), 3) + 1):
+        array = dataset.GetRasterBand(band_index).ReadAsArray(
+            min_x,
+            min_y,
+            width,
+            height,
+            buf_xsize=buffer_width,
+            buf_ysize=buffer_height,
+        )
+        if array is not None:
+            bands.append(np.asarray(array))
+    if not bands:
+        return None
+    while len(bands) < 3:
+        bands.append(bands[-1])
+
+    normalized = []
+    for array in bands[:3]:
+        if array.dtype == np.uint8:
+            normalized.append(array)
+            continue
+        finite = array[np.isfinite(array)]
+        if finite.size == 0:
+            normalized.append(np.zeros(array.shape, dtype=np.uint8))
+            continue
+        low, high = np.percentile(finite, [1.0, 99.0])
+        high = max(float(high), float(low) + 1.0)
+        normalized.append(
+            np.clip(
+                (array.astype(np.float32) - float(low))
+                * 255.0
+                / (high - float(low)),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+        )
+    rgb = np.dstack(normalized)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    local_points = np.asarray(
+        [
+            (
+                (float(point.x) - min_x) * scale,
+                (float(point.y) - min_y) * scale,
+            )
+            for point in points
+        ],
+        dtype=np.float32,
+    )
+    return gray, local_points, float(scale)
+
+
+def _raster_row_direction(
+    gray,
+    local_points,
+    scale: float,
+    cv2,
+    np,
+    row_tolerance_px: float,
+    max_gap_px: float,
+    min_length_px: float,
+) -> Dict[str, float]:
+    """Estimate visible row direction from bright local structure and Hough lines."""
+    empty = {
+        "angle": 0.0,
+        "confidence": 0.0,
+        "support": 0.0,
+        "dominance": 0.0,
+        "segments": 0.0,
+        "longest_px": 0.0,
+    }
+    if gray is None or local_points is None or len(local_points) < 8:
+        return empty
+
+    support_mask = np.zeros(gray.shape, dtype=np.uint8)
+    radius = max(3, int(round(max(4.0, row_tolerance_px * 1.6) * scale)))
+    for x_value, y_value in local_points:
+        cv2.circle(
+            support_mask,
+            (int(round(float(x_value))), int(round(float(y_value)))),
+            radius,
+            255,
+            -1,
+            cv2.LINE_8,
+        )
+    mask_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (max(3, radius // 2 * 2 + 1),) * 2
+    )
+    support_mask = cv2.dilate(support_mask, mask_kernel, iterations=1)
+
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.1)
+    background = cv2.GaussianBlur(gray, (0, 0), max(3.5, 5.0 * scale))
+    local = cv2.subtract(smooth, background)
+    top_kernel_size = max(5, int(round(9.0 * scale)) | 1)
+    top_hat = cv2.morphologyEx(
+        gray,
+        cv2.MORPH_TOPHAT,
+        cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (top_kernel_size, top_kernel_size)
+        ),
+    )
+    response = cv2.max(local, top_hat)
+    valid = response[support_mask > 0]
+    if valid.size < 32:
+        return empty
+    threshold = max(3.0, float(np.percentile(valid, 70.0)))
+    bright = np.zeros(gray.shape, dtype=np.uint8)
+    bright[(response >= threshold) & (support_mask > 0)] = 255
+    bright = cv2.morphologyEx(
+        bright,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    edges = cv2.Canny(response, max(2, int(threshold * 0.45)), max(5, int(threshold)))
+    evidence = cv2.bitwise_or(bright, edges)
+    evidence = cv2.bitwise_and(evidence, support_mask)
+
+    max_dimension = max(gray.shape)
+    minimum_length = max(
+        22,
+        int(
+            round(
+                min(
+                    120.0,
+                    max(float(min_length_px) * 0.45, max_dimension * 0.035),
+                )
+                * scale
+            )
+        ),
+    )
+    maximum_gap = max(
+        10, int(round(min(float(max_gap_px) * 0.40, 36.0) * scale))
+    )
+    hough_threshold = max(16, int(round(minimum_length * 0.45)))
+    raw_lines = cv2.HoughLinesP(
+        evidence,
+        1.0,
+        math.pi / 720.0,
+        threshold=hough_threshold,
+        minLineLength=minimum_length,
+        maxLineGap=maximum_gap,
+    )
+    if raw_lines is None:
+        return empty
+
+    segments = []
+    for values in raw_lines.reshape(-1, 4):
+        x1, y1, x2, y2 = [float(value) for value in values]
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < minimum_length:
+            continue
+        angle = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180.0
+        # Squared length makes long visible rows dominate short cross pieces.
+        segments.append((angle, length * length, length / max(scale, 1.0e-9)))
+    if not segments:
+        return empty
+    segments.sort(key=lambda item: item[2], reverse=True)
+    segments = segments[:800]
+
+    mode = _hough_angle_mode([(item[0], item[1]) for item in segments])
+    local_lengths = [
+        item[2]
+        for item in segments
+        if _angle_delta(item[0], mode["angle"]) <= 4.0
+    ]
+    longest = max(local_lengths, default=0.0)
+    segment_score = min(1.0, mode["local_count"] / 12.0)
+    length_score = min(
+        1.0, longest / max(float(min_length_px) * 1.5, 80.0)
+    )
+    support_score = min(1.0, mode["support"] / 0.45)
+    confidence = (
+        0.40 * support_score
+        + 0.20 * mode["dominance"]
+        + 0.20 * segment_score
+        + 0.20 * length_score
+    )
+    return {
+        "angle": float(mode["angle"]),
+        "confidence": float(confidence),
+        "support": float(mode["support"]),
+        "dominance": float(mode["dominance"]),
+        "segments": float(mode["local_count"]),
+        "longest_px": float(longest),
+    }
+
+
+def _point_components_at_link(
+    points: Sequence[object],
+    cv2,
+    np,
+    link_distance_px: int,
+) -> List[List[object]]:
+    if not points:
+        return []
+    link = max(3, int(link_distance_px))
+    if link % 2 == 0:
+        link += 1
+    min_x = int(math.floor(min(point.x for point in points))) - link
+    min_y = int(math.floor(min(point.y for point in points))) - link
+    max_x = int(math.ceil(max(point.x for point in points))) + link + 1
+    max_y = int(math.ceil(max(point.y for point in points))) + link + 1
+    width = max_x - min_x
+    height = max_y - min_y
+    if width <= 0 or height <= 0 or width * height > 16_000_000:
+        return [list(points)]
+    mask = np.zeros((height, width), dtype=np.uint8)
+    for point in points:
+        x_value = int(round(float(point.x))) - min_x
+        y_value = int(round(float(point.y))) - min_y
+        if 0 <= x_value < width and 0 <= y_value < height:
+            mask[y_value, x_value] = 255
+    density = cv2.dilate(
+        mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (link, link)),
+        iterations=1,
+    )
+    labels = cv2.connectedComponents(density, 8)[1]
+    grouped: Dict[int, List[object]] = {}
+    for point in points:
+        x_value = int(round(float(point.x))) - min_x
+        y_value = int(round(float(point.y))) - min_y
+        label = (
+            int(labels[y_value, x_value])
+            if 0 <= x_value < width and 0 <= y_value < height
+            else 0
+        )
+        if label > 0:
+            grouped.setdefault(label, []).append(point)
+    return sorted(grouped.values(), key=len, reverse=True)
+
+
+def _stable_major_components(
+    points: Sequence[object],
+    cv2,
+    np,
+    minimum_fraction: float = 0.15,
+) -> List[List[object]]:
+    """Split only when the same major-component count persists at 21/29/41 px."""
+    if len(points) < 160:
+        return [list(points)]
+    minimum_size = max(40, int(math.ceil(len(points) * minimum_fraction)))
+    trials = []
+    for link in (21, 29, 41):
+        groups = _point_components_at_link(points, cv2, np, link)
+        trials.append([group for group in groups if len(group) >= minimum_size])
+    counts = [len(groups) for groups in trials]
+    if not counts or counts[0] < 2 or len(set(counts)) != 1:
+        return [list(points)]
+    middle = trials[1]
+    if sum(len(group) for group in middle) < 0.72 * len(points):
+        return [list(points)]
+    return middle
+
+
+def _estimate_raster_directions(
+    dataset,
+    result,
+    cv2,
+    np,
+    row_tolerance_px: float,
+    max_gap_px: float,
+    min_points: int,
+    min_length_px: float,
+) -> Dict[int, Dict[str, float]]:
+    points_by_cluster: Dict[int, List[object]] = {}
+    for point in result.points:
+        cluster_id = int(getattr(point, "cluster_id", 0))
+        if cluster_id > 0:
+            points_by_cluster.setdefault(cluster_id, []).append(point)
+
+    estimates: Dict[int, Dict[str, float]] = {}
+    margin = max(24.0, float(row_tolerance_px) * 4.0)
+    for cluster_id, points in sorted(points_by_cluster.items()):
+        window = _read_cluster_gray(
+            dataset,
+            points,
+            cv2,
+            np,
+            margin_px=margin,
+        )
+        if window is None:
+            estimate = {
+                "angle": 0.0,
+                "confidence": 0.0,
+                "support": 0.0,
+                "dominance": 0.0,
+                "segments": 0.0,
+                "longest_px": 0.0,
+            }
+        else:
+            estimate = _raster_row_direction(
+                window[0],
+                window[1],
+                window[2],
+                cv2,
+                np,
+                row_tolerance_px=row_tolerance_px,
+                max_gap_px=max_gap_px,
+                min_length_px=min_length_px,
+            )
+        components = _stable_major_components(points, cv2, np)
+        component_estimates = []
+        if len(components) >= 2:
+            for component in components:
+                component_window = _read_cluster_gray(
+                    dataset,
+                    component,
+                    cv2,
+                    np,
+                    margin_px=margin,
+                )
+                if component_window is None:
+                    continue
+                component_estimate = _raster_row_direction(
+                    component_window[0],
+                    component_window[1],
+                    component_window[2],
+                    cv2,
+                    np,
+                    row_tolerance_px=row_tolerance_px,
+                    max_gap_px=max_gap_px,
+                    min_length_px=min_length_px,
+                )
+                if (
+                    component_estimate["confidence"] >= 0.60
+                    and component_estimate["segments"] >= 4
+                ):
+                    component_estimates.append(
+                        (component, component_estimate)
+                    )
+        if len(component_estimates) >= 2:
+            component_angles = [
+                (item[1]["angle"], len(item[0]) * item[1]["confidence"])
+                for item in component_estimates
+            ]
+            consensus = _shared_angle(component_angles)
+            maximum_disagreement = max(
+                _angle_delta(item[1]["angle"], consensus)
+                for item in component_estimates
+            )
+            if (
+                maximum_disagreement <= 6.0
+                and (
+                    estimate["confidence"] <= 0.0
+                    or _angle_delta(consensus, estimate["angle"]) <= 8.0
+                )
+            ):
+                total_weight = sum(weight for _, weight in component_angles)
+                estimate["angle"] = float(consensus)
+                estimate["confidence"] = float(
+                    sum(
+                        len(component) * item["confidence"] * item["confidence"]
+                        for component, item in component_estimates
+                    )
+                    / max(total_weight, 1.0e-12)
+                )
+                estimate["support"] = float(
+                    sum(
+                        len(component) * item["confidence"] * item["support"]
+                        for component, item in component_estimates
+                    )
+                    / max(total_weight, 1.0e-12)
+                )
+                estimate["dominance"] = float(
+                    sum(
+                        len(component) * item["confidence"] * item["dominance"]
+                        for component, item in component_estimates
+                    )
+                    / max(total_weight, 1.0e-12)
+                )
+                estimate["segments"] = float(
+                    sum(item["segments"] for _, item in component_estimates)
+                )
+                estimate["longest_px"] = float(
+                    max(
+                        item["longest_px"]
+                        for _, item in component_estimates
+                    )
+                )
+                estimate["component_count"] = float(len(component_estimates))
+        estimate.setdefault("component_count", 1.0)
+        estimate["raw_angle"] = float(estimate["angle"])
+        raw_point_support, raw_qualified_tracks = _qualified_track_support(
+            points,
+            estimate["raw_angle"],
+            row_tolerance_px=row_tolerance_px,
+            max_gap_px=max_gap_px,
+            min_points=min_points,
+            min_length_px=min_length_px,
+        )
+        estimate["raw_point_support"] = float(raw_point_support)
+        estimate["raw_qualified_tracks"] = float(raw_qualified_tracks)
+        footprint = _robust_long_edge_angle(points, trim_fraction=0.02)
+        # A clipped/triangular footprint can disagree with a strongly visible
+        # row family.  In that case refine locally within +/-2.5 degrees using
+        # point-row reconstruction, without requiring OBB agreement.
+        should_refine = _should_refine_raster_angle(
+            estimate,
+            point_count=len(points),
+            footprint_angle=float(footprint["angle"]),
+            min_length_px=min_length_px,
+        )
+        strong_refine = _strong_raster_evidence(
+            estimate,
+            point_count=len(points),
+            min_length_px=min_length_px,
+            require_point_rows=True,
+        )
+        if should_refine:
+            refined_angle, point_support, qualified_tracks = (
+                _refine_image_angle_with_points(
+                    points,
+                    estimate["angle"],
+                    row_tolerance_px=row_tolerance_px,
+                    max_gap_px=max_gap_px,
+                    min_points=min_points,
+                    min_length_px=min_length_px,
+                )
+            )
+            estimate["refine_mode"] = (
+                "STRONG_RASTER"
+                if strong_refine
+                and _angle_delta(
+                    estimate["raw_angle"], footprint["angle"]
+                )
+                > 3.0
+                else "OBB_AGREE"
+            )
+        else:
+            refined_angle = float(estimate["angle"])
+            point_support = float(raw_point_support)
+            qualified_tracks = int(raw_qualified_tracks)
+            estimate["refine_mode"] = "NONE"
+        estimate["angle"] = float(refined_angle)
+        if float(estimate["confidence"]) <= 0.0:
+            point_support, qualified_tracks = _qualified_track_support(
+                points,
+                estimate["angle"],
+                row_tolerance_px=row_tolerance_px,
+                max_gap_px=max_gap_px,
+                min_points=min_points,
+                min_length_px=min_length_px,
+            )
+        estimate["point_support"] = float(point_support)
+        estimate["qualified_tracks"] = float(qualified_tracks)
+        # Raster evidence is accepted only if the same angle also reconstructs
+        # multiple observed point rows; this rejects waves, shore edges, boats.
+        estimate["confidence"] = float(
+            0.78 * estimate["confidence"]
+            + 0.22 * min(1.0, point_support / 0.70)
+        )
+        estimates[cluster_id] = estimate
+    return estimates
+
+
+def _angle_loss(
+    tracks: Sequence[Sequence[object]], angle_deg: float, clip_px: float
+) -> float:
+    residuals: List[float] = []
+    for track in tracks:
+        across = [_project_xy(point.x, point.y, angle_deg)[1] for point in track]
+        center = _median(across)
+        residuals.extend(min(abs(value - center), clip_px) for value in across)
+    if not residuals:
+        return float("inf")
+    return _quantile(residuals, 0.65) + 0.35 * _quantile(residuals, 0.90)
+
+
+def _refine_cluster_angle(
+    tracks: Sequence[Sequence[object]],
+    initial_angle: float,
+    search_degrees: float = 8.0,
+    step_degrees: float = 0.10,
+) -> float:
+    best_angle = float(initial_angle) % 180.0
+    best_loss = float("inf")
+    steps = int(round(2.0 * search_degrees / step_degrees))
+    for index in range(steps + 1):
+        delta = -search_degrees + index * step_degrees
+        angle = (float(initial_angle) + delta) % 180.0
+        loss = _angle_loss(tracks, angle, clip_px=8.0)
+        if loss < best_loss:
+            best_loss = loss
+            best_angle = angle
+    return best_angle
+
+
+def _dominant_source_line(points: Sequence[object]) -> int:
+    counts: Dict[int, int] = {}
+    for point in points:
+        line_id = int(getattr(point, "line_id", 0))
+        if line_id > 0:
+            counts[line_id] = counts.get(line_id, 0) + 1
+    if not counts:
+        return 0
+    return min(counts, key=lambda line_id: (-counts[line_id], line_id))
+
+
+def _build_parallel_tracks(
+    points: Sequence[object],
+    angle_deg: float,
+    row_tolerance_px: float,
+    max_gap_px: float,
+    min_points: int,
+) -> List[List[object]]:
+    """Re-track points into fixed-direction rows after footprint orientation.
+
+    The v3 engine's line IDs are intentionally ignored here.  Otherwise a
+    cluster first grouped along its short edge could never be corrected merely
+    by changing the final line angle.
+    """
+    items = []
+    for point in points:
+        along, across = _project_xy(point.x, point.y, angle_deg)
+        items.append((along, across, point))
+    items.sort(
+        key=lambda item: (
+            item[0],
+            item[1],
+            int(getattr(item[2], "point_id", 0)),
+        )
+    )
+
+    tolerance = max(float(row_tolerance_px), 0.5)
+    max_gap = max(float(max_gap_px), 1.0)
+    active: List[Dict[str, object]] = []
+    tracks: List[Dict[str, object]] = []
+    for along, across, point in items:
+        active = [
+            track
+            for track in active
+            if along - float(track["last_along"]) <= max_gap
+        ]
+        best = None
+        best_key = None
+        for track in active:
+            gap = along - float(track["last_along"])
+            if gap < -1.0e-7 or gap > max_gap:
+                continue
+            delta = abs(across - float(track["across_center"]))
+            if delta > tolerance:
+                continue
+            key = (delta + 0.0125 * gap, delta, gap, int(track["track_id"]))
+            if best_key is None or key < best_key:
+                best = track
+                best_key = key
+
+        if best is None:
+            track = {
+                "track_id": len(tracks),
+                "points": [point],
+                "across_values": [float(across)],
+                "across_center": float(across),
+                "last_along": float(along),
+            }
+            tracks.append(track)
+            active.append(track)
+            continue
+
+        best["points"].append(point)
+        best["across_values"].append(float(across))
+        # A short rolling median is stable against one misplaced candidate and
+        # cannot drift progressively into the neighbouring buoy row.
+        recent = best["across_values"][-11:]
+        best["across_center"] = _median(recent)
+        best["last_along"] = float(along)
+
+    retained = [
+        list(track["points"])
+        for track in tracks
+        if len(track["points"]) >= int(min_points)
+    ]
+    retained.sort(
+        key=lambda track: (
+            _median([_project_xy(point.x, point.y, angle_deg)[1] for point in track]),
+            _project_xy(track[0].x, track[0].y, angle_deg)[0],
+        )
+    )
+    return retained
+
+
+def _split_by_gap(
+    points: Sequence[object], angle_deg: float, max_gap_px: float
+) -> List[List[object]]:
+    ordered = sorted(
+        points, key=lambda point: _project_xy(point.x, point.y, angle_deg)[0]
+    )
+    if not ordered:
+        return []
+    parts: List[List[object]] = [[ordered[0]]]
+    last_along = _project_xy(ordered[0].x, ordered[0].y, angle_deg)[0]
+    for point in ordered[1:]:
+        along = _project_xy(point.x, point.y, angle_deg)[0]
+        if along - last_along > float(max_gap_px):
+            parts.append([])
+        parts[-1].append(point)
+        last_along = along
+    return [part for part in parts if part]
+
+
+def _fit_segment(
+    points: Sequence[object],
+    cluster_id: int,
+    source_line_id: int,
+    angle_deg: float,
+    max_residual_px: float,
+    min_points: int,
+    min_length_px: float,
+    min_confidence: float,
+    detection_threshold: float,
+) -> Optional[Dict[str, object]]:
+    if len(points) < min_points:
+        return None
+    uv = [_project_xy(point.x, point.y, angle_deg) for point in points]
+    across_center = _median([item[1] for item in uv])
+    retained = [
+        (point, along, across)
+        for point, (along, across) in zip(points, uv)
+        if abs(across - across_center) <= max_residual_px
+    ]
+    if len(retained) < min_points:
+        return None
+    across_center = _median([item[2] for item in retained])
+    retained = [
+        item
+        for item in retained
+        if abs(item[2] - across_center) <= max_residual_px
+    ]
+    if len(retained) < min_points:
+        return None
+    retained.sort(key=lambda item: item[1])
+    along_values = [item[1] for item in retained]
+    length_px = max(along_values) - min(along_values)
+    if length_px < min_length_px:
+        return None
+    residuals = [abs(item[2] - across_center) for item in retained]
+    gaps = [
+        along_values[index] - along_values[index - 1]
+        for index in range(1, len(along_values))
+    ]
+    positive_gaps = [gap for gap in gaps if gap > 0.25]
+    median_gap = _median(positive_gaps)
+    gap_mad = _median([abs(gap - median_gap) for gap in positive_gaps])
+    gap_cv = gap_mad / max(median_gap, 1.0)
+    mean_score = sum(float(item[0].score) for item in retained) / len(retained)
+    image_confidence = min(
+        1.0, mean_score / max(float(detection_threshold) * 2.5, 35.0)
+    )
+    alignment_confidence = math.exp(
+        -_quantile(residuals, 0.95) / max(max_residual_px, 0.5)
+    )
+    regularity_confidence = math.exp(-1.4 * gap_cv)
+    count_confidence = min(1.0, len(retained) / max(min_points * 2.0, 10.0))
+    confidence = (
+        0.35 * image_confidence
+        + 0.30 * alignment_confidence
+        + 0.20 * regularity_confidence
+        + 0.15 * count_confidence
+    )
+    if confidence < min_confidence:
+        return None
+    start = _unproject_uv(min(along_values), across_center, angle_deg)
+    end = _unproject_uv(max(along_values), across_center, angle_deg)
+    snapped_points = []
+    for point, along, across in retained:
+        snapped = _unproject_uv(along, across_center, angle_deg)
+        snapped_points.append(
+            {
+                "source": point,
+                "raw": (float(point.x), float(point.y)),
+                "snapped": snapped,
+                "residual": abs(float(across) - across_center),
+            }
+        )
+    return {
+        "cluster_id": int(cluster_id),
+        "source_line_id": int(source_line_id),
+        "angle_deg": float(angle_deg),
+        "length_px": float(length_px),
+        "avg_gap_px": float(sum(positive_gaps) / max(len(positive_gaps), 1)),
+        "median_gap_px": float(median_gap),
+        "residual_p95_px": float(_quantile(residuals, 0.95)),
+        "fit_residual_limit": float(max_residual_px),
+        "confidence": float(confidence),
+        "start": start,
+        "end": end,
+        "points": snapped_points,
+    }
+
+
+def _build_straight_lines(
+    result,
+    guide: Optional[Dict[str, object]],
+    guide_cluster_id: Optional[int],
+    raster_estimates: Optional[Dict[int, Dict[str, float]]],
+    row_tolerance_px: float,
+    max_residual_px: float,
+    max_gap_px: float,
+    min_points: int,
+    min_length_px: float,
+    min_confidence: float,
+) -> Tuple[
+    List[Dict[str, object]],
+    Dict[int, float],
+    Dict[int, Dict[str, object]],
+]:
+    points_by_line: Dict[int, List[object]] = {}
+    points_by_cluster: Dict[int, List[object]] = {}
+    for point in result.points:
+        cluster_id = int(getattr(point, "cluster_id", 0))
+        if cluster_id > 0:
+            points_by_cluster.setdefault(cluster_id, []).append(point)
+        if int(point.line_id) > 0:
+            points_by_line.setdefault(int(point.line_id), []).append(point)
+
+    lines_by_cluster: Dict[int, List[object]] = {}
+    for line in result.lines:
+        cluster_id = int(line.cluster_id)
+        if guide_cluster_id is not None and cluster_id != guide_cluster_id:
+            continue
+        if int(line.line_id) in points_by_line:
+            lines_by_cluster.setdefault(cluster_id, []).append(line)
+
+    fitted: List[Dict[str, object]] = []
+    cluster_angles: Dict[int, float] = {}
+    cluster_diagnostics: Dict[int, Dict[str, object]] = {}
+    for cluster_id, source_lines in sorted(lines_by_cluster.items()):
+        cluster_points = points_by_cluster.get(cluster_id, [])
+        legacy_tracks = [points_by_line[int(line.line_id)] for line in source_lines]
+        initial = _shared_angle(
+            [
+                (float(line.angle_deg), len(points_by_line[int(line.line_id)]))
+                for line in source_lines
+            ]
+        )
+        footprint = _robust_long_edge_angle(
+            cluster_points, trim_fraction=0.02
+        )
+        full_footprint = _robust_long_edge_angle(
+            cluster_points, trim_fraction=0.0
+        )
+        core_full_delta = _angle_delta(
+            footprint["angle"], full_footprint["angle"]
+        )
+        raster = dict(
+            (raster_estimates or {}).get(
+                cluster_id,
+                {
+                    "angle": 0.0,
+                    "raw_angle": 0.0,
+                    "confidence": 0.0,
+                    "support": 0.0,
+                    "dominance": 0.0,
+                    "segments": 0.0,
+                    "longest_px": 0.0,
+                    "point_support": 0.0,
+                    "qualified_tracks": 0.0,
+                    "raw_point_support": 0.0,
+                    "raw_qualified_tracks": 0.0,
+                    "refine_mode": "NONE",
+                    "component_count": 0.0,
+                },
+            )
+        )
+        if guide is not None and cluster_id == guide_cluster_id:
+            angle = float(guide["angle"])
+            direction_source = "GUIDE"
+            direction_confidence = 1.0
+        else:
+            raster_plausible = min(
+                _angle_delta(raster["angle"], footprint["angle"]),
+                _angle_delta(raster["angle"], initial),
+            ) <= 30.0
+            raster_reliable = (
+                len(cluster_points) >= 40
+                and float(raster["confidence"]) >= 0.62
+                and float(raster["support"]) >= 0.18
+                and int(raster["segments"]) >= 4
+                and float(raster["point_support"]) >= 0.45
+                and int(raster["qualified_tracks"]) >= 2
+                and float(raster["longest_px"]) >= max(float(min_length_px), 40.0)
+                and raster_plausible
+            )
+            # A nearly square footprint has no stable "long" edge.  Only in
+            # that genuinely ambiguous case retain the robust legacy track
+            # direction.  Requiring the full and 2%-trimmed rectangles to
+            # agree prevents a sparse detached object from rotating the cage.
+            if raster_reliable:
+                angle = float(raster["angle"])
+                direction_source = "RASTER_HOUGH"
+                direction_confidence = float(raster["confidence"])
+            elif (
+                len(cluster_points) >= 40
+                and footprint["aspect_ratio"] >= 1.70
+                and footprint["long_span"] >= max(float(min_length_px), 10.0)
+                and _angle_delta(
+                    footprint["angle"], full_footprint["angle"]
+                ) <= 3.0
+            ):
+                angle = float(footprint["angle"])
+                direction_source = "LONG_EDGE"
+                aspect_score = min(
+                    1.0, max(0.0, (float(footprint["aspect_ratio"]) - 1.0) / 3.0)
+                )
+                stability_score = max(0.0, 1.0 - core_full_delta / 3.0)
+                direction_confidence = 0.35 + 0.65 * aspect_score * stability_score
+            else:
+                angle = _refine_cluster_angle(legacy_tracks, initial)
+                direction_source = "TRACK"
+                direction_confidence = 0.35
+        cluster_angles[cluster_id] = angle
+        effective_residual_px = _effective_residual_limit(
+            requested_px=max_residual_px,
+            row_tolerance_px=row_tolerance_px,
+            direction_source=direction_source,
+            raster=raster,
+            point_count=len(cluster_points),
+            min_length_px=min_length_px,
+        )
+        cluster_diagnostics[cluster_id] = {
+            "old_angle": float(initial),
+            "new_angle": float(angle),
+            "direction_source": direction_source,
+            "direction_confidence": float(direction_confidence),
+            "obb_aspect": float(footprint["aspect_ratio"]),
+            "obb_angle": float(footprint["angle"]),
+            "core_full_delta": float(core_full_delta),
+            "image_angle": float(raster["angle"]),
+            "image_raw_angle": float(raster.get("raw_angle", raster["angle"])),
+            "image_confidence": float(raster["confidence"]),
+            "image_support": float(raster["support"]),
+            "image_segments": int(raster["segments"]),
+            "image_components": int(raster.get("component_count", 0)),
+            "image_point_support": float(raster["point_support"]),
+            "image_refine_mode": str(raster.get("refine_mode", "NONE")),
+            "point_count": len(cluster_points),
+            "fit_residual_limit": float(effective_residual_px),
+        }
+
+        retracked = _build_parallel_tracks(
+            cluster_points,
+            angle_deg=angle,
+            row_tolerance_px=row_tolerance_px,
+            max_gap_px=max_gap_px,
+            min_points=min_points,
+        )
+        for raw_points in retracked:
+            for part in _split_by_gap(raw_points, angle, max_gap_px):
+                segment = _fit_segment(
+                    part,
+                    cluster_id=cluster_id,
+                    source_line_id=_dominant_source_line(part),
+                    angle_deg=angle,
+                    max_residual_px=effective_residual_px,
+                    min_points=min_points,
+                    min_length_px=min_length_px,
+                    min_confidence=min_confidence,
+                    detection_threshold=float(result.threshold),
+                )
+                if segment is not None:
+                    segment["direction_source"] = direction_source
+                    segment["direction_confidence"] = float(direction_confidence)
+                    segment["obb_aspect"] = float(footprint["aspect_ratio"])
+                    segment["obb_angle"] = float(footprint["angle"])
+                    segment["core_full_delta"] = float(core_full_delta)
+                    segment["track_angle"] = float(initial)
+                    segment["image_angle"] = float(raster["angle"])
+                    segment["image_raw_angle"] = float(
+                        raster.get("raw_angle", raster["angle"])
+                    )
+                    segment["image_confidence"] = float(raster["confidence"])
+                    segment["image_support"] = float(raster["support"])
+                    segment["image_segments"] = int(raster["segments"])
+                    segment["image_components"] = int(
+                        raster.get("component_count", 0)
+                    )
+                    segment["image_refine_mode"] = str(
+                        raster.get("refine_mode", "NONE")
+                    )
+                    fitted.append(segment)
+    return fitted, cluster_angles, cluster_diagnostics
+
+
+def _remove_crossings(
+    lines: Sequence[Dict[str, object]]
+) -> Tuple[List[Dict[str, object]], int]:
+    ranked = sorted(
+        lines,
+        key=lambda line: (
+            float(line["confidence"]) * math.log1p(len(line["points"]))
+            * math.log1p(float(line["length_px"])),
+            len(line["points"]),
+            float(line["length_px"]),
+        ),
+        reverse=True,
+    )
+    accepted: List[Dict[str, object]] = []
+    removed = 0
+    for candidate in ranked:
+        crosses = any(
+            _proper_cross(
+                candidate["start"],
+                candidate["end"],
+                existing["start"],
+                existing["end"],
+            )
+            for existing in accepted
+        )
+        if crosses:
+            removed += 1
+        else:
+            accepted.append(candidate)
+    accepted.sort(
+        key=lambda line: (
+            int(line["cluster_id"]),
+            _project_xy(
+                0.5 * (line["start"][0] + line["end"][0]),
+                0.5 * (line["start"][1] + line["end"][1]),
+                float(line["angle_deg"]),
+            )[1],
+            _project_xy(
+                line["start"][0], line["start"][1], float(line["angle_deg"])
+            )[0],
+        )
+    )
+    return accepted, removed
+
+
+def _point_fields() -> QgsFields:
+    fields = QgsFields()
+    fields.append(QgsField("point_id", QVariant.Int))
+    fields.append(QgsField("cluster_id", QVariant.Int))
+    fields.append(QgsField("line_id", QVariant.Int))
+    fields.append(QgsField("pt_idx", QVariant.Int))
+    fields.append(QgsField("confidence", QVariant.Double))
+    fields.append(QgsField("img_score", QVariant.Double))
+    fields.append(QgsField("snap_px", QVariant.Double))
+    fields.append(QgsField("raw_x_px", QVariant.Double))
+    fields.append(QgsField("raw_y_px", QVariant.Double))
+    fields.append(QgsField("snap_x_px", QVariant.Double))
+    fields.append(QgsField("snap_y_px", QVariant.Double))
+    fields.append(QgsField("source", QVariant.String))
+    return fields
+
+
+def _line_fields() -> QgsFields:
+    fields = QgsFields()
+    fields.append(QgsField("line_id", QVariant.Int))
+    fields.append(QgsField("cluster_id", QVariant.Int))
+    fields.append(QgsField("src_line", QVariant.Int))
+    fields.append(QgsField("n_points", QVariant.Int))
+    fields.append(QgsField("angle_px", QVariant.Double))
+    fields.append(QgsField("angle_map", QVariant.Double))
+    fields.append(QgsField("length_px", QVariant.Double))
+    fields.append(QgsField("length_m", QVariant.Double))
+    fields.append(QgsField("avg_gap_px", QVariant.Double))
+    fields.append(QgsField("resid_p95", QVariant.Double))
+    fields.append(QgsField("fit_resid_limit", QVariant.Double))
+    fields.append(QgsField("confidence", QVariant.Double))
+    fields.append(QgsField("direction_src", QVariant.String))
+    fields.append(QgsField("direction_conf", QVariant.Double))
+    fields.append(QgsField("image_angle", QVariant.Double))
+    fields.append(QgsField("image_raw_angle", QVariant.Double))
+    fields.append(QgsField("image_conf", QVariant.Double))
+    fields.append(QgsField("image_support", QVariant.Double))
+    fields.append(QgsField("image_segments", QVariant.Int))
+    fields.append(QgsField("image_components", QVariant.Int))
+    fields.append(QgsField("obb_angle", QVariant.Double))
+    fields.append(QgsField("obb_aspect", QVariant.Double))
+    fields.append(QgsField("track_angle", QVariant.Double))
+    fields.append(QgsField("core_full_delta", QVariant.Double))
+    fields.append(QgsField("guided", QVariant.Int))
+    fields.append(QgsField("topology", QVariant.String))
+    return fields
+
+
+class _PointStyle(QgsProcessingLayerPostProcessorInterface):
+    @staticmethod
+    def create():
+        return _PointStyle()
+
+    def postProcessLayer(self, layer, context, feedback):
+        symbol = QgsMarkerSymbol.createSimple(
+            {
+                "name": "circle",
+                "color": "255,230,0,230",
+                "outline_color": "20,20,20,220",
+                "outline_width": "0.15",
+                "size": "1.35",
+            }
+        )
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+
+class _LineStyle(QgsProcessingLayerPostProcessorInterface):
+    @staticmethod
+    def create():
+        return _LineStyle()
+
+    def postProcessLayer(self, layer, context, feedback):
+        symbol = QgsLineSymbol.createSimple(
+            {"line_color": "255,0,170,235", "line_width": "0.55"}
+        )
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+
+class BuoyLineDetectorV8(QgsProcessingAlgorithm):
+    INPUT = "INPUT"
+    INPUT_CRS = "INPUT_CRS"
+    GUIDE = "GUIDE"
+    TOP_PERCENTILE = "TOP_PERCENTILE"
+    TILE_PERCENTILE = "TILE_PERCENTILE"
+    MIN_BRIGHTNESS = "MIN_BRIGHTNESS"
+    MIN_SCORE = "MIN_SCORE"
+    CLUSTER_DILATE = "CLUSTER_DILATE"
+    ROW_TOLERANCE = "ROW_TOLERANCE"
+    MAX_RESIDUAL = "MAX_RESIDUAL"
+    MAX_GAP = "MAX_GAP"
+    MIN_POINTS = "MIN_POINTS"
+    MIN_LENGTH = "MIN_LENGTH"
+    MIN_CONFIDENCE = "MIN_CONFIDENCE"
+    WATER_MASK = "WATER_MASK"
+    SNAP_POINTS = "SNAP_POINTS"
+    OUTPUT_POINTS = "OUTPUT_POINTS"
+    OUTPUT_LINES = "OUTPUT_LINES"
+    POINT_COUNT = "POINT_COUNT"
+    LINE_COUNT = "LINE_COUNT"
+    CROSSINGS_REMOVED = "CROSSINGS_REMOVED"
+    STATUS = "STATUS"
+
+    def name(self):
+        return "buoy_line_detector_v8"
+
+    def displayName(self):
+        return "Nhận diện hàng phao theo cấu trúc ảnh (v8)"
+
+    def group(self):
+        return "Aquaculture Buoy Detection"
+
+    def groupId(self):
+        return "aquaculture_buoy_detection"
+
+    def shortHelpString(self):
+        return (
+            "Phát hiện điểm phao từ GeoTIFF và xuất các dây thẳng. Mỗi cụm dùng "
+            "Hough trên chính texture raster để tìm hướng các hàng phao dài nhìn thấy. "
+            "Guide line có ưu tiên cao nhất; khi bằng chứng ảnh yếu, thuật toán fallback "
+            "về cạnh dài OBB robust rồi hướng track cũ. Toàn bộ điểm được gom lại theo "
+            "hướng đã chọn; các dây trong cụm song song tuyệt đối. Có thể "
+            "cấp một guide line: thuật toán dùng hướng guide và chỉ xử lý cụm "
+            "gần guide nhất. Điểm được snap vuông góc lên dây nhưng raw_x/raw_y "
+            "và snap_px vẫn được lưu để kiểm tra. Mọi giao cắt thực được loại "
+            "theo confidence. Confidence chỉ là proxy; khi chưa có nhãn chuẩn, "
+            "kết quả mang trạng thái UNVERIFIED_WITHOUT_REFERENCE_LABELS."
+        )
+
+    def createInstance(self):
+        return BuoyLineDetectorV8()
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(self.INPUT, "GeoTIFF đầu vào")
+        )
+        self.addParameter(
+            QgsProcessingParameterCrs(
+                self.INPUT_CRS,
+                "CRS dùng khi GeoTIFF chưa nhúng CRS",
+                defaultValue="EPSG:4326",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.GUIDE,
+                "Guide line/cạnh một cụm phao (tùy chọn)",
+                [QgsProcessing.TypeVectorLine],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.TOP_PERCENTILE,
+                "Ngưỡng điểm toàn ảnh (percentile)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=98.2,
+                minValue=90.0,
+                maxValue=99.99,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.TILE_PERCENTILE,
+                "Ngưỡng điểm cục bộ (percentile)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=97.8,
+                minValue=90.0,
+                maxValue=99.99,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_BRIGHTNESS,
+                "Độ sáng tối thiểu của phao (0-255)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=82.0,
+                minValue=0.0,
+                maxValue=255.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_SCORE,
+                "Tương phản cục bộ tối thiểu",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=6.0,
+                minValue=0.0,
+                maxValue=255.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.CLUSTER_DILATE,
+                "Khoảng nối điểm thành cụm (pixel)",
+                QgsProcessingParameterNumber.Integer,
+                defaultValue=55,
+                minValue=8,
+                maxValue=150,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.ROW_TOLERANCE,
+                "Dung sai gom điểm vào dây (pixel)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=6.0,
+                minValue=1.0,
+                maxValue=20.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MAX_RESIDUAL,
+                "Sai lệch tối đa trước khi snap (pixel)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=4.0,
+                minValue=0.5,
+                maxValue=20.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MAX_GAP,
+                "Khoảng đứt tối đa dọc dây (pixel)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=90.0,
+                minValue=5.0,
+                maxValue=1000.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_POINTS,
+                "Số phao tối thiểu trên một dây",
+                QgsProcessingParameterNumber.Integer,
+                defaultValue=6,
+                minValue=3,
+                maxValue=100,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_LENGTH,
+                "Chiều dài dây tối thiểu (pixel)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=80.0,
+                minValue=5.0,
+                maxValue=10000.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_CONFIDENCE,
+                "Confidence tối thiểu (proxy, không phải accuracy)",
+                QgsProcessingParameterNumber.Double,
+                defaultValue=0.35,
+                minValue=0.0,
+                maxValue=1.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.WATER_MASK,
+                "Lọc nền nước thích nghi của engine v3",
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.SNAP_POINTS,
+                "Snap điểm output lên dây thẳng",
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSink(
+                self.OUTPUT_POINTS,
+                "Điểm phao",
+                QgsProcessing.TypeVectorPoint,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSink(
+                self.OUTPUT_LINES,
+                "Dây phao thẳng, song song, không giao",
+                QgsProcessing.TypeVectorLine,
+            )
+        )
+        self.addOutput(QgsProcessingOutputNumber(self.POINT_COUNT, "Số điểm phao"))
+        self.addOutput(QgsProcessingOutputNumber(self.LINE_COUNT, "Số dây phao"))
+        self.addOutput(
+            QgsProcessingOutputNumber(
+                self.CROSSINGS_REMOVED, "Số dây bị loại vì giao cắt"
+            )
+        )
+        self.addOutput(QgsProcessingOutputString(self.STATUS, "Trạng thái đánh giá"))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        raster_layer = self.parameterAsRasterLayer(parameters, self.INPUT, context)
+        if raster_layer is None:
+            raise QgsProcessingException("Cần chọn raster đầu vào.")
+        input_path = _clean_source_path(raster_layer.source())
+        if not input_path.lower().endswith((".tif", ".tiff")):
+            raise QgsProcessingException("Đầu vào phải là GeoTIFF (.tif/.tiff).")
+        if not Path(input_path).is_file():
+            raise QgsProcessingException(f"Không tìm thấy raster: {input_path}")
+        raster_crs = raster_layer.crs()
+        if not raster_crs.isValid():
+            raster_crs = self.parameterAsCrs(parameters, self.INPUT_CRS, context)
+        if not raster_crs.isValid():
+            raise QgsProcessingException(
+                "Raster chưa có CRS hợp lệ và chưa chọn CRS dự phòng."
+            )
+
+        geotransform, dataset = _raster_affine(input_path)
+        guide_source = self.parameterAsSource(parameters, self.GUIDE, context)
+        guide = _guide_from_source(
+            guide_source, raster_crs, context, geotransform
+        )
+
+        top_percentile = self.parameterAsDouble(
+            parameters, self.TOP_PERCENTILE, context
+        )
+        tile_percentile = self.parameterAsDouble(
+            parameters, self.TILE_PERCENTILE, context
+        )
+        min_brightness = self.parameterAsDouble(
+            parameters, self.MIN_BRIGHTNESS, context
+        )
+        min_score = self.parameterAsDouble(parameters, self.MIN_SCORE, context)
+        cluster_dilate = self.parameterAsInt(
+            parameters, self.CLUSTER_DILATE, context
+        )
+        row_tolerance = self.parameterAsDouble(
+            parameters, self.ROW_TOLERANCE, context
+        )
+        max_residual = self.parameterAsDouble(
+            parameters, self.MAX_RESIDUAL, context
+        )
+        max_gap = self.parameterAsDouble(parameters, self.MAX_GAP, context)
+        min_points = self.parameterAsInt(parameters, self.MIN_POINTS, context)
+        min_length = self.parameterAsDouble(parameters, self.MIN_LENGTH, context)
+        min_confidence = self.parameterAsDouble(
+            parameters, self.MIN_CONFIDENCE, context
+        )
+        water_mask = self.parameterAsBool(parameters, self.WATER_MASK, context)
+        snap_points = self.parameterAsBool(parameters, self.SNAP_POINTS, context)
+
+        engine = _load_engine()
+        config = engine.CauHinhNhanDien(
+            input_path=input_path,
+            top_percentile=top_percentile,
+            tile_percentile=tile_percentile,
+            min_value=min_brightness,
+            min_score=min_score,
+            cluster_dilate_px=cluster_dilate,
+            row_tolerance_px=row_tolerance,
+            max_link_gap_px=max_gap,
+            min_points_per_line=min_points,
+            min_line_length_px=min_length,
+            ignore_google_earth_marks=False,
+            use_water_background_mask=water_mask,
+        )
+
+        def progress(percent, message):
+            if feedback.isCanceled():
+                raise QgsProcessingException("Đã hủy.")
+            feedback.setProgress(min(float(percent) * 0.72, 72.0))
+            feedback.pushInfo(str(message))
+
+        feedback.pushInfo(f"Engine: {_resolve_engine_path()}")
+        feedback.pushInfo("Không xóa cứng watermark; geometry sẽ loại nhiễu.")
+        result = engine.nhan_dien_day_phao(config, progress)
+        feedback.pushInfo("Đang ước lượng hướng hàng phao trực tiếp từ raster.")
+        cv2, np = engine._can_thu_vien()
+        raster_estimates = _estimate_raster_directions(
+            dataset,
+            result,
+            cv2,
+            np,
+            row_tolerance_px=row_tolerance,
+            max_gap_px=max_gap,
+            min_points=min_points,
+            min_length_px=min_length,
+        )
+        dataset = None
+
+        guide_cluster_id = _select_guide_cluster(result, guide)
+        if guide is not None:
+            feedback.pushInfo(
+                "Guide angle {:.3f}°, cụm gần nhất: {}.".format(
+                    float(guide["angle"]), guide_cluster_id
+                )
+            )
+
+        feedback.setProgress(75.0)
+        fitted, cluster_angles, cluster_diagnostics = _build_straight_lines(
+            result=result,
+            guide=guide,
+            guide_cluster_id=guide_cluster_id,
+            raster_estimates=raster_estimates,
+            row_tolerance_px=row_tolerance,
+            max_residual_px=max_residual,
+            max_gap_px=max_gap,
+            min_points=min_points,
+            min_length_px=min_length,
+            min_confidence=min_confidence,
+        )
+        for cluster_id, diagnostic in sorted(cluster_diagnostics.items()):
+            feedback.pushInfo(
+                "Cụm {}: track {:.2f}° | image {:.2f}° -> {:.2f}° (conf {:.2f}, "
+                "support {:.2f}, seg={}, comp={}) | OBB {:.2f}° (aspect {:.2f}) -> {:.2f}° | "
+                "{} conf {:.2f} | {} điểm".format(
+                    cluster_id,
+                    float(diagnostic["old_angle"]),
+                    float(diagnostic["image_raw_angle"]),
+                    float(diagnostic["image_angle"]),
+                    float(diagnostic["image_confidence"]),
+                    float(diagnostic["image_support"]),
+                    int(diagnostic["image_segments"]),
+                    int(diagnostic["image_components"]),
+                    float(diagnostic["obb_angle"]),
+                    float(diagnostic["obb_aspect"]),
+                    float(diagnostic["new_angle"]),
+                    diagnostic["direction_source"],
+                    float(diagnostic["direction_confidence"]),
+                    int(diagnostic["point_count"]),
+                )
+            )
+        accepted, crossings_removed = _remove_crossings(fitted)
+        feedback.pushInfo(
+            f"Fit thẳng: {len(fitted)} dây; loại {crossings_removed} dây giao cắt."
+        )
+
+        point_fields = _point_fields()
+        line_fields = _line_fields()
+        point_sink, point_dest = self.parameterAsSink(
+            parameters,
+            self.OUTPUT_POINTS,
+            context,
+            point_fields,
+            QgsWkbTypes.Point,
+            raster_crs,
+        )
+        line_sink, line_dest = self.parameterAsSink(
+            parameters,
+            self.OUTPUT_LINES,
+            context,
+            line_fields,
+            QgsWkbTypes.LineString,
+            raster_crs,
+        )
+        if point_sink is None or line_sink is None:
+            raise QgsProcessingException("Không tạo được output sink.")
+
+        distance = QgsDistanceArea()
+        distance.setSourceCrs(raster_crs, context.transformContext())
+        try:
+            distance.setEllipsoid("WGS84")
+        except Exception:
+            pass
+
+        point_id = 1
+        output_line_id = 1
+        point_count = 0
+        for line in accepted:
+            line["line_id"] = output_line_id
+            map_start = _pixel_to_map(
+                geotransform, line["start"][0], line["start"][1]
+            )
+            map_end = _pixel_to_map(
+                geotransform, line["end"][0], line["end"][1]
+            )
+            line_geometry = QgsGeometry.fromPolylineXY(
+                [QgsPointXY(*map_start), QgsPointXY(*map_end)]
+            )
+            map_dx = map_end[0] - map_start[0]
+            map_dy = map_end[1] - map_start[1]
+            map_angle = math.degrees(math.atan2(map_dy, map_dx)) % 180.0
+            try:
+                length_m = float(
+                    distance.measureLine(QgsPointXY(*map_start), QgsPointXY(*map_end))
+                )
+            except Exception:
+                length_m = float(line_geometry.length())
+
+            line_feature = QgsFeature(line_fields)
+            line_feature.setGeometry(line_geometry)
+            line_feature.setAttributes(
+                [
+                    output_line_id,
+                    int(line["cluster_id"]),
+                    int(line["source_line_id"]),
+                    len(line["points"]),
+                    float(line["angle_deg"]),
+                    float(map_angle),
+                    float(line["length_px"]),
+                    length_m,
+                    float(line["avg_gap_px"]),
+                    float(line["residual_p95_px"]),
+                    float(line["fit_residual_limit"]),
+                    float(line["confidence"]),
+                    str(line["direction_source"]),
+                    float(line["direction_confidence"]),
+                    float(line["image_angle"]),
+                    float(line["image_raw_angle"]),
+                    float(line["image_confidence"]),
+                    float(line["image_support"]),
+                    int(line["image_segments"]),
+                    int(line["image_components"]),
+                    float(line["obb_angle"]),
+                    float(line["obb_aspect"]),
+                    float(line["track_angle"]),
+                    float(line["core_full_delta"]),
+                    1 if guide_cluster_id == int(line["cluster_id"]) else 0,
+                    "NO_CROSSING",
+                ]
+            )
+            line_sink.addFeature(line_feature)
+
+            ordered_points = sorted(
+                line["points"],
+                key=lambda item: _project_xy(
+                    item["snapped"][0],
+                    item["snapped"][1],
+                    float(line["angle_deg"]),
+                )[0],
+            )
+            for point_index, item in enumerate(ordered_points, start=1):
+                source_point = item["source"]
+                output_pixel = item["snapped"] if snap_points else item["raw"]
+                map_point = _pixel_to_map(
+                    geotransform, output_pixel[0], output_pixel[1]
+                )
+                feature = QgsFeature(point_fields)
+                feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(*map_point)))
+                feature.setAttributes(
+                    [
+                        point_id,
+                        int(line["cluster_id"]),
+                        output_line_id,
+                        point_index,
+                        float(line["confidence"]),
+                        float(source_point.score),
+                        float(item["residual"]),
+                        float(item["raw"][0]),
+                        float(item["raw"][1]),
+                        float(item["snapped"][0]),
+                        float(item["snapped"][1]),
+                        "observed_snapped" if snap_points else "observed_raw",
+                    ]
+                )
+                point_sink.addFeature(feature)
+                point_id += 1
+                point_count += 1
+            output_line_id += 1
+
+        line_count = output_line_id - 1
+        feedback.setProgress(100.0)
+        feedback.pushWarning(
+            "Chưa có ground truth độc lập: không được diễn giải confidence thành accuracy."
+        )
+        feedback.pushInfo(
+            f"Hoàn tất: {point_count} điểm, {line_count} dây, "
+            f"{len(cluster_angles)} cụm; topology NO_CROSSING."
+        )
+
+        try:
+            context.layerToLoadOnCompletionDetails(point_dest).setPostProcessor(
+                _PointStyle.create()
+            )
+            context.layerToLoadOnCompletionDetails(line_dest).setPostProcessor(
+                _LineStyle.create()
+            )
+        except Exception:
+            pass
+
+        return {
+            self.OUTPUT_POINTS: point_dest,
+            self.OUTPUT_LINES: line_dest,
+            self.POINT_COUNT: point_count,
+            self.LINE_COUNT: line_count,
+            self.CROSSINGS_REMOVED: crossings_removed,
+            self.STATUS: VALIDATION_STATUS,
+        }
+

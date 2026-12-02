@@ -1,0 +1,24 @@
+{
+ "package": "DayPhao_QGIS",
+ "algorithm": "buoy_line_detector_v11",
+ "version": "1.0.0",
+ "ai_runtime_required": false,
+ "validation_status": "UNVERIFIED_WITHOUT_REFERENCE_LABELS",
+ "files": {
+  "buoy_line_detector_v11.py": "b129e756effbed02dfd76eed522d3d34d75be9362bc6c32a995472dfdc1762c0",
+  "_dayphao_v11_private/buoy_line_detector_v8.py.txt": "a9cb7b729c0dd98426fc1bca42fd3baf2b9894f2289f8fc856da65d46e7d1f50",
+  "_dayphao_v11_private/buoy_line_detector_algorithm_ver3.py.txt": "95de80d705c9e631edede68dfed1b561260bb713c96783fbfd02787b3b3320f6"
+ },
+ "source_sha256": {
+  "buoy_line_detector_v11.py": "a1eeeca39606cbf167fdeb1c7ae2b60db4aa31bc187f9b3e04c30148b2a89e19",
+  "buoy_line_detector_v8.py": "3b0b7ec52e31bd4c0b9b0c1adf41273ae52bd50f31d8970e4b3170bdf01472fe",
+  "buoy_line_detector_algorithm_ver3.py": "95de80d705c9e631edede68dfed1b561260bb713c96783fbfd02787b3b3320f6"
+ },
+ "git_sha": "e2af2b41f266d0f48f857306940d1bcf32b3dfd9",
+ "git_dirty": true,
+ "allow_dirty": true,
+ "built_at_utc": "2026-09-03T15:36:38.482593Z",
+ "builder_host": "DESKTOP-KQQSNQ4",
+ "source_tree_sha256": "9e5168bfaabca6191b1176e184c56707e8ee52032427c7c09637cf327d9ae356"
+}
+

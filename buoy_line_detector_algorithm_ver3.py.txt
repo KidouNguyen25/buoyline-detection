@@ -1,0 +1,1689 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import os
+import sys
+import types
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from qgis.PyQt.QtCore import QVariant
+from qgis.core import (
+    QgsFeature,
+    QgsField,
+    QgsFillSymbol,
+    QgsFields,
+    QgsGeometry,
+    QgsLineSymbol,
+    QgsMarkerSymbol,
+    QgsPointXY,
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingException,
+    QgsProcessingLayerPostProcessorInterface,
+    QgsProcessingParameterBoolean,
+    QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingParameterNumber,
+    QgsProcessingParameterRasterLayer,
+    QgsSingleSymbolRenderer,
+    QgsWkbTypes,
+)
+
+
+if __name__ not in sys.modules:
+    sys.modules[__name__] = types.ModuleType(__name__)
+
+
+ProgressCallback = Optional[Callable[[int, str], None]]
+
+
+class RuntimeDependencyError(RuntimeError):
+    pass
+
+
+@dataclass
+class CauHinhNhanDien:
+    input_path: str
+    top_percentile: float = 98.2
+    tile_percentile: float = 97.8
+    min_value: float = 82.0
+    min_score: float = 6.0
+    min_dot_area_px: int = 1
+    max_dot_area_px: int = 120
+    max_dot_size_px: int = 22
+    max_dot_aspect: float = 5.0
+    min_point_separation_px: int = 5
+    tile_size_px: int = 512
+    cluster_dilate_px: int = 55
+    min_cluster_points: int = 18
+    row_tolerance_px: float = 12.0
+    max_link_gap_px: float = 90.0
+    min_points_per_line: int = 6
+    min_line_length_px: float = 80.0
+    max_average_gap_px: float = 52.0
+    min_cluster_support_ratio: float = 0.35
+    min_good_cluster_support_ratio: float = 0.82
+    min_good_cluster_median_length_px: float = 300.0
+    min_large_grid_support_ratio: float = 0.62
+    min_large_grid_q75_length_px: float = 430.0
+    min_large_grid_line_count: int = 30
+    min_track_mean_score: float = 28.0
+    min_low_score_track_length_px: float = 650.0
+    min_low_score_track_points: int = 18
+    isolated_track_max_mean_score: float = 45.0
+    min_parallel_neighbor_tracks: int = 1
+    parallel_neighbor_across_px: float = 100.0
+    parallel_neighbor_min_overlap_px: float = 100.0
+    weak_point_recovery: bool = False
+    weak_score_factor: float = 0.62
+    weak_min_value: float = 55.0
+    max_wave_noise_support_ratio: float = 0.82
+    max_wave_noise_density: float = 0.00065
+    min_wave_noise_width_px: float = 2500.0
+    min_wave_noise_height_px: float = 900.0
+    max_wave_noise_median_length_px: float = 520.0
+    min_wave_noise_fragment_ratio: float = 0.030
+    max_sparse_land_support_ratio: float = 0.90
+    max_sparse_land_density: float = 0.00025
+    max_sparse_land_median_length_px: float = 450.0
+    min_sparse_land_width_px: float = 1500.0
+    min_sparse_land_height_px: float = 1500.0
+    linked_points_only: bool = True
+    ignore_google_earth_marks: bool = True
+    use_water_background_mask: bool = True
+    water_hue_min: int = 78
+    water_hue_max: int = 105
+    water_min_saturation: int = 20
+    water_min_value: int = 20
+    water_mask_dilate_px: int = 17
+    lower_left_ignore_width_pct: float = 25.0
+    lower_left_ignore_height_pct: float = 11.0
+    top_ignore_height_pct: float = 2.0
+
+
+@dataclass
+class DiemPhao:
+    point_id: int
+    x: float
+    y: float
+    area_px: int
+    score: float
+    bright: float
+    cluster_id: int = 0
+    line_id: int = 0
+    point_index: int = 0
+
+
+@dataclass
+class DayPhao:
+    line_id: int
+    cluster_id: int
+    angle_deg: float
+    length_px: float
+    avg_gap_px: float
+    points: List[Tuple[float, float]]
+
+
+@dataclass
+class CumPhao:
+    cluster_id: int
+    point_count: int
+    angle_deg: float
+    line_count: int
+    support_ratio: float
+    bbox_px: Tuple[int, int, int, int]
+
+
+@dataclass
+class KetQuaNhanDien:
+    input_path: str
+    width: int
+    height: int
+    crop_x: int
+    crop_y: int
+    crop_width: int
+    crop_height: int
+    threshold: float
+    raw_point_count: int
+    points: List[DiemPhao]
+    lines: List[DayPhao]
+    clusters: List[CumPhao]
+
+
+@dataclass
+class AnhDaDoc:
+    bgr: object
+    width: int
+    height: int
+    x_offset: int = 0
+    y_offset: int = 0
+
+
+def _can_thu_vien():
+    try:
+        import cv2
+        import numpy as np
+    except Exception as exc:
+        raise RuntimeDependencyError(
+            "Thiếu numpy hoặc OpenCV/cv2 trong Python của QGIS."
+        ) from exc
+    return cv2, np
+
+
+def _bao_cao(progress: ProgressCallback, percent: int, message: str) -> None:
+    if progress is not None:
+        progress(int(percent), str(message))
+
+
+def _doc_anh_bgr(path: str, cv2, np):
+    extension = os.path.splitext(str(path).lower())[1]
+    if extension in (".tif", ".tiff"):
+        try:
+            return _doc_geotiff_bang_gdal(path, cv2, np)
+        except Exception as gdal_exc:
+            bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                height, width = bgr.shape[:2]
+                return AnhDaDoc(bgr=bgr, width=int(width), height=int(height))
+            raise RuntimeError(f"Không đọc được GeoTIFF bằng GDAL hoặc OpenCV: {gdal_exc}") from gdal_exc
+
+    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if bgr is not None:
+        height, width = bgr.shape[:2]
+        return AnhDaDoc(bgr=bgr, width=int(width), height=int(height))
+
+    return _doc_geotiff_bang_gdal(path, cv2, np)
+
+
+def _doc_geotiff_bang_gdal(path: str, cv2, np) -> AnhDaDoc:
+    try:
+        from osgeo import gdal
+    except Exception as exc:
+        raise RuntimeDependencyError(
+            "OpenCV không đọc được ảnh và GDAL/osgeo không khả dụng."
+        ) from exc
+
+    dataset = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if dataset is None or dataset.RasterCount < 1:
+        raise RuntimeError(f"Không mở được raster: {path}")
+
+    xoff, yoff, xsize, ysize = _tim_cua_so_anh_hop_le(dataset, np)
+    band_count = min(3, int(dataset.RasterCount))
+    bands = [
+        dataset.GetRasterBand(i + 1).ReadAsArray(
+            int(xoff),
+            int(yoff),
+            int(xsize),
+            int(ysize),
+        )
+        for i in range(band_count)
+    ]
+    while len(bands) < 3:
+        bands.append(bands[-1])
+    rgb = np.dstack([_to_uint8_array(band, np) for band in bands[:3]])
+    return AnhDaDoc(
+        bgr=cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+        width=int(dataset.RasterXSize),
+        height=int(dataset.RasterYSize),
+        x_offset=int(xoff),
+        y_offset=int(yoff),
+    )
+
+
+def _tim_cua_so_anh_hop_le(dataset, np) -> Tuple[int, int, int, int]:
+    width = int(dataset.RasterXSize)
+    height = int(dataset.RasterYSize)
+    if width <= 0 or height <= 0:
+        return 0, 0, max(width, 1), max(height, 1)
+
+    max_sample = 1800
+    scale = max(float(width) / float(max_sample), float(height) / float(max_sample), 1.0)
+    sample_width = max(1, int(round(width / scale)))
+    sample_height = max(1, int(round(height / scale)))
+    band_count = min(3, int(dataset.RasterCount))
+    valid_mask = None
+
+    for band_index in range(1, band_count + 1):
+        band = dataset.GetRasterBand(band_index)
+        sample = band.ReadAsArray(buf_xsize=sample_width, buf_ysize=sample_height)
+        if sample is None:
+            continue
+        mask = np.asarray(sample) > 5
+        valid_mask = mask if valid_mask is None else (valid_mask | mask)
+
+    if valid_mask is None or not bool(valid_mask.any()):
+        return 0, 0, width, height
+
+    ys, xs = np.nonzero(valid_mask)
+    margin = 64
+    x0 = max(0, int(math.floor(float(xs.min()) * width / sample_width)) - margin)
+    y0 = max(0, int(math.floor(float(ys.min()) * height / sample_height)) - margin)
+    x1 = min(width, int(math.ceil(float(xs.max() + 1) * width / sample_width)) + margin)
+    y1 = min(height, int(math.ceil(float(ys.max() + 1) * height / sample_height)) + margin)
+
+    if x1 <= x0 or y1 <= y0:
+        return 0, 0, width, height
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def _to_uint8_array(array, np):
+    arr = np.asarray(array)
+    if arr.dtype == np.uint8:
+        return arr
+    valid = arr[np.isfinite(arr)]
+    if valid.size == 0:
+        return np.zeros(arr.shape, dtype=np.uint8)
+    lo, hi = np.percentile(valid, [2, 98])
+    if hi <= lo:
+        hi = lo + 1.0
+    scaled = (arr.astype(np.float32) - float(lo)) * 255.0 / float(hi - lo)
+    return np.clip(scaled, 0, 255).astype(np.uint8)
+
+
+def _score_anh(bgr, cv2, np):
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    value = hsv[:, :, 2]
+    saturation = hsv[:, :, 1]
+
+    local_2 = cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 2.0))
+    local_5 = cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 5.0))
+    top_hat = cv2.morphologyEx(
+        gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    )
+    white = np.clip(
+        value.astype(np.int16) - (saturation.astype(np.int16) * 35) // 100,
+        0,
+        255,
+    ).astype(np.uint8)
+    white_top = cv2.subtract(white, cv2.GaussianBlur(white, (0, 0), 4.0))
+    score = cv2.max(cv2.max(local_2, local_5), cv2.max(top_hat, white_top))
+    return gray, value, score
+
+
+def _nguong_thich_nghi(score, config: CauHinhNhanDien, cv2, np):
+    height, width = score.shape
+    global_threshold = max(
+        float(config.min_score), float(np.percentile(score, config.top_percentile))
+    )
+    thresholds = np.full((height, width), global_threshold, np.float32)
+    tile_size = max(128, int(config.tile_size_px))
+    for y in range(0, height, tile_size):
+        y_stop = min(y + tile_size, height)
+        for x in range(0, width, tile_size):
+            x_stop = min(x + tile_size, width)
+            tile = score[y:y_stop, x:x_stop]
+            tile_threshold = float(np.percentile(tile, config.tile_percentile))
+            tile_threshold = max(float(config.min_score), tile_threshold)
+            tile_threshold = min(tile_threshold, global_threshold * 1.15)
+            tile_threshold = max(tile_threshold, global_threshold * 0.50)
+            thresholds[y:y_stop, x:x_stop] = tile_threshold
+    thresholds = cv2.GaussianBlur(thresholds, (0, 0), tile_size / 8.0)
+    return thresholds, global_threshold
+
+
+def _mask_chu_google(mask, config: CauHinhNhanDien) -> None:
+    height, width = mask.shape
+    bottom_start = int(height * (1.0 - config.lower_left_ignore_height_pct / 100.0))
+    right_stop = int(width * config.lower_left_ignore_width_pct / 100.0)
+    if bottom_start < height and right_stop > 0:
+        mask[bottom_start:, :right_stop] = False
+    top_stop = int(height * config.top_ignore_height_pct / 100.0)
+    if top_stop > 0:
+        mask[:top_stop, :] = False
+
+
+def _mat_na_nen_nuoc(bgr, config: CauHinhNhanDien, cv2, np):
+    blurred = cv2.GaussianBlur(bgr, (0, 0), 9.0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    water_mask = (
+        (hue >= int(config.water_hue_min))
+        & (hue <= int(config.water_hue_max))
+        & (saturation >= int(config.water_min_saturation))
+        & (value >= int(config.water_min_value))
+    )
+    kernel_size = max(3, int(config.water_mask_dilate_px))
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    water_mask = cv2.morphologyEx(water_mask.astype("uint8"), cv2.MORPH_OPEN, kernel) > 0
+    water_mask = cv2.dilate(water_mask.astype("uint8"), kernel, iterations=1) > 0
+    return water_mask
+
+
+def _loc_ung_vien_diem(bgr, config: CauHinhNhanDien, cv2, np):
+    _, value, score = _score_anh(bgr, cv2, np)
+    threshold_map, global_threshold = _nguong_thich_nghi(score, config, cv2, np)
+    mask = (score.astype(np.float32) >= threshold_map) & (value >= config.min_value)
+    water_mask = None
+    if config.use_water_background_mask:
+        water_mask = _mat_na_nen_nuoc(bgr, config, cv2, np)
+        mask &= water_mask
+    if config.ignore_google_earth_marks:
+        _mask_chu_google(mask, config)
+
+    height, width = score.shape
+    candidates = []
+
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask.astype("uint8"), 8
+    )
+    for label in range(1, count):
+        x, y, w, h, area = stats[label]
+        if area < config.min_dot_area_px or area > config.max_dot_area_px:
+            continue
+        if w > config.max_dot_size_px or h > config.max_dot_size_px:
+            continue
+        aspect = max(w / max(h, 1), h / max(w, 1))
+        if aspect > config.max_dot_aspect:
+            continue
+        cx, cy = centroids[label]
+        xi = int(min(max(round(cx), 0), width - 1))
+        yi = int(min(max(round(cy), 0), height - 1))
+        candidates.append(
+            (float(score[yi, xi]), float(value[yi, xi]), float(cx), float(cy), int(area))
+        )
+
+    local_max = cv2.dilate(
+        score, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    peak_mask = (
+        (score == local_max)
+        & (score.astype(np.float32) >= threshold_map * 0.92)
+        & (value >= config.min_value)
+    )
+    if water_mask is not None:
+        peak_mask &= water_mask
+    if config.ignore_google_earth_marks:
+        _mask_chu_google(peak_mask, config)
+    ys, xs = np.nonzero(peak_mask)
+    for x, y in zip(xs, ys):
+        candidates.append(
+            (float(score[y, x]), float(value[y, x]), float(x), float(y), 1)
+        )
+
+    if config.weak_point_recovery:
+        weak_threshold = np.maximum(
+            threshold_map * float(config.weak_score_factor),
+            float(config.min_score),
+        )
+        weak_peak_mask = (
+            (score == local_max)
+            & (score.astype(np.float32) >= weak_threshold)
+            & (value >= float(config.weak_min_value))
+            & ~peak_mask
+        )
+        if water_mask is not None:
+            weak_peak_mask &= water_mask
+        if config.ignore_google_earth_marks:
+            _mask_chu_google(weak_peak_mask, config)
+        ys, xs = np.nonzero(weak_peak_mask)
+        for x, y in zip(xs, ys):
+            candidates.append(
+                (float(score[y, x]) * 0.92, float(value[y, x]), float(x), float(y), 1)
+            )
+
+    candidates.sort(reverse=True, key=lambda item: item[0])
+    occupied = np.zeros(score.shape, np.uint8)
+    radius = max(1, int(config.min_point_separation_px))
+    points: List[DiemPhao] = []
+    next_id = 1
+    for point_score, bright, x, y, area in candidates:
+        xi = int(round(x))
+        yi = int(round(y))
+        if xi < 0 or yi < 0 or xi >= width or yi >= height:
+            continue
+        y0 = max(0, yi - radius)
+        y1 = min(height, yi + radius + 1)
+        x0 = max(0, xi - radius)
+        x1 = min(width, xi + radius + 1)
+        if occupied[y0:y1, x0:x1].any():
+            continue
+        occupied[y0:y1, x0:x1] = 1
+        points.append(
+            DiemPhao(
+                point_id=next_id,
+                x=float(x),
+                y=float(y),
+                area_px=int(area),
+                score=float(point_score),
+                bright=float(bright),
+            )
+        )
+        next_id += 1
+    return points, float(global_threshold)
+
+
+def _gom_cum_diem(points: Sequence[DiemPhao], shape, config, cv2, np):
+    height, width = shape[:2]
+    point_mask = np.zeros((height, width), np.uint8)
+    for point in points:
+        x = int(round(point.x))
+        y = int(round(point.y))
+        if 0 <= x < width and 0 <= y < height:
+            point_mask[y, x] = 255
+
+    kernel_size = max(3, int(config.cluster_dilate_px))
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    density = cv2.dilate(
+        point_mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)),
+        iterations=1,
+    )
+    labels = cv2.connectedComponentsWithStats(density, 8)[1]
+    grouped: Dict[int, List[DiemPhao]] = {}
+    for point in points:
+        x = int(round(point.x))
+        y = int(round(point.y))
+        if 0 <= x < width and 0 <= y < height:
+            label = int(labels[y, x])
+            if label > 0:
+                grouped.setdefault(label, []).append(point)
+
+    clusters: List[List[DiemPhao]] = []
+    next_cluster_id = 1
+    for _, group in sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True):
+        if len(group) < int(config.min_cluster_points):
+            continue
+        for point in group:
+            point.cluster_id = next_cluster_id
+        clusters.append(group)
+        next_cluster_id += 1
+    return clusters
+
+
+def _score_goc(arr, angle_deg, row_tol, max_gap, min_line, np):
+    angle = math.radians(angle_deg)
+    axis = np.array([math.cos(angle), math.sin(angle)])
+    normal = np.array([-math.sin(angle), math.cos(angle)])
+    along = arr @ axis
+    across = arr @ normal
+    bins = np.floor(across / max(row_tol, 1.0)).astype(np.int32)
+    order = np.lexsort((along, bins))
+    sorted_bins = bins[order]
+    sorted_along = along[order]
+
+    total = 0.0
+    i = 0
+    count = len(arr)
+    while i < count:
+        j = i + 1
+        while j < count and sorted_bins[j] == sorted_bins[i]:
+            j += 1
+        if j - i >= min_line:
+            last = sorted_along[i]
+            start = sorted_along[i]
+            n = 1
+            for value in sorted_along[i + 1 : j]:
+                if value - last > max_gap:
+                    if n >= min_line:
+                        total += n * n + 0.08 * n * max(0.0, last - start)
+                    n = 1
+                    start = value
+                else:
+                    n += 1
+                last = value
+            if n >= min_line:
+                total += n * n + 0.08 * n * max(0.0, last - start)
+        i = j
+    return total
+
+
+def _chuan_hoa_goc(angle_deg: float) -> float:
+    return float(angle_deg % 180.0)
+
+
+def _goc_pca(group: Sequence[DiemPhao], np) -> float:
+    if len(group) < 3:
+        return 0.0
+    arr = np.array([[point.x, point.y] for point in group], dtype=np.float64)
+    centered = arr - arr.mean(axis=0)
+    cov = np.cov(centered.T)
+    values, vectors = np.linalg.eigh(cov)
+    vector = vectors[:, int(np.argmax(values))]
+    return _chuan_hoa_goc(math.degrees(math.atan2(float(vector[1]), float(vector[0]))))
+
+
+def _phan_vi(sorted_values: Sequence[float], fraction: float) -> float:
+    if not sorted_values:
+        return 0.0
+    index = int(round((len(sorted_values) - 1) * float(fraction)))
+    index = min(max(index, 0), len(sorted_values) - 1)
+    return float(sorted_values[index])
+
+
+def _danh_gia_huong_bang_track(group: Sequence[DiemPhao], angle: float, config: CauHinhNhanDien, np):
+    arr = np.array([[point.x, point.y] for point in group], dtype=np.float64)
+    angle_rad = math.radians(angle)
+    axis = np.array([math.cos(angle_rad), math.sin(angle_rad)])
+    normal = np.array([-math.sin(angle_rad), math.cos(angle_rad)])
+    along = arr @ axis
+    across = arr @ normal
+    bins = np.floor(across / max(config.row_tolerance_px, 1.0)).astype(np.int32)
+    order = np.lexsort((along, bins))
+    sorted_bins = bins[order]
+    sorted_along = along[order]
+
+    lengths = []
+    support_count = 0
+    i = 0
+    count = len(sorted_bins)
+    while i < count:
+        j = i + 1
+        while j < count and sorted_bins[j] == sorted_bins[i]:
+            j += 1
+        start = sorted_along[i]
+        last = sorted_along[i]
+        n = 1
+        for value in sorted_along[i + 1 : j]:
+            gap = value - last
+            if gap > config.max_link_gap_px:
+                length = max(0.0, last - start)
+                if n >= config.min_points_per_line and length >= config.min_line_length_px:
+                    lengths.append(float(length))
+                    support_count += n
+                start = value
+                n = 1
+            else:
+                n += 1
+            last = value
+        length = max(0.0, last - start)
+        if n >= config.min_points_per_line and length >= config.min_line_length_px:
+            lengths.append(float(length))
+            support_count += n
+        i = j
+
+    lengths.sort()
+    support_ratio = support_count / max(len(group), 1)
+    median_length = _phan_vi(lengths, 0.50)
+    q75_length = _phan_vi(lengths, 0.75)
+    q90_length = _phan_vi(lengths, 0.90)
+    long_count = sum(1 for value in lengths if value >= config.min_good_cluster_median_length_px)
+    score = (
+        support_ratio * len(group) * 0.22
+        + long_count * 24.0
+        + median_length * 1.2
+        + q75_length * 6.0
+        + q90_length * 18.0
+        - len(lengths) * 5.0
+    )
+    if support_ratio < 0.25:
+        score *= 0.35
+    return score, lengths, support_ratio, median_length, q75_length
+
+
+def _danh_gia_huong_chinh_xac(group: Sequence[DiemPhao], angle: float, config: CauHinhNhanDien):
+    raw_tracks = _tach_tracks(group, angle, config)
+    lengths = []
+    point_counts = []
+    support_points = set()
+    for track in raw_tracks:
+        length, avg_gap, _ = _line_stats(track)
+        if length < config.min_line_length_px or avg_gap > config.max_average_gap_px:
+            continue
+        mean_score = sum(point.score for point in track) / max(len(track), 1)
+        if mean_score < config.min_track_mean_score and (
+            length < config.min_low_score_track_length_px
+            or len(track) < int(config.min_low_score_track_points)
+        ):
+            continue
+        lengths.append(float(length))
+        point_counts.append(len(track))
+        for point in track:
+            support_points.add(id(point))
+
+    lengths.sort()
+    point_counts.sort()
+    support_ratio = len(support_points) / max(len(group), 1)
+    median_length = _phan_vi(lengths, 0.50)
+    q75_length = _phan_vi(lengths, 0.75)
+    q90_length = _phan_vi(lengths, 0.90)
+    median_points = _phan_vi(point_counts, 0.50)
+    long_count = sum(1 for value in lengths if value >= config.min_good_cluster_median_length_px)
+    score = (
+        support_ratio * len(group) * 0.25
+        + median_length * 8.0
+        + q75_length * 5.0
+        + q90_length * 2.0
+        + median_points * 90.0
+        + long_count * 18.0
+        - len(lengths) * 4.0
+    )
+    if len(lengths) < 2:
+        score *= 0.25
+    return score
+
+
+def _chon_huong_day(group: Sequence[DiemPhao], config: CauHinhNhanDien, np):
+    arr = np.array([[point.x, point.y] for point in group], dtype=np.float64)
+    if len(arr) < config.min_points_per_line:
+        return 0.0
+
+    coarse = []
+    for angle in range(0, 180, 3):
+        score = _score_goc(
+            arr,
+            angle,
+            config.row_tolerance_px,
+            config.max_link_gap_px,
+            config.min_points_per_line,
+            np,
+        )
+        coarse.append((score, angle))
+    candidate_angles = set()
+    for _, base_angle in sorted(coarse, reverse=True)[:6]:
+        for delta in range(-4, 5, 2):
+            candidate_angles.add(round(_chuan_hoa_goc(base_angle + delta), 3))
+            candidate_angles.add(round(_chuan_hoa_goc(base_angle + 90 + delta), 3))
+
+    pca_angle = _goc_pca(group, np)
+    for delta in range(-6, 7, 3):
+        candidate_angles.add(round(_chuan_hoa_goc(pca_angle + delta), 3))
+        candidate_angles.add(round(_chuan_hoa_goc(pca_angle + 90 + delta), 3))
+
+    quick_scores = []
+    for angle in sorted(candidate_angles):
+        score, _, _, _, _ = _danh_gia_huong_bang_track(group, angle, config, np)
+        quick_scores.append((score, angle))
+
+    final_candidates = set()
+    for _, angle in sorted(quick_scores, reverse=True)[:10]:
+        for delta in (-2.0, 0.0, 2.0):
+            final_candidates.add(round(_chuan_hoa_goc(angle + delta), 3))
+
+    best_score = -1.0
+    best_angle = 0.0
+    for angle in sorted(final_candidates):
+        score = _danh_gia_huong_chinh_xac(group, angle, config)
+        if score > best_score:
+            best_score = score
+            best_angle = angle
+    return float(best_angle)
+
+
+def _tach_tracks(group: Sequence[DiemPhao], angle_deg: float, config: CauHinhNhanDien):
+    angle = math.radians(angle_deg)
+    ux, uy = math.cos(angle), math.sin(angle)
+    nx, ny = -uy, ux
+    items = []
+    for point in group:
+        along = point.x * ux + point.y * uy
+        across = point.x * nx + point.y * ny
+        items.append((along, across, point))
+    items.sort(key=lambda item: (item[0], item[1]))
+
+    active = []
+    all_tracks = []
+    for along, across, point in items:
+        active = [
+            track
+            for track in active
+            if along - track["last_along"] <= config.max_link_gap_px
+        ]
+        best = None
+        best_cost = 1.0e9
+        for track in active:
+            gap = along - track["last_along"]
+            if gap < -1.0e-6 or gap > config.max_link_gap_px:
+                continue
+            predicted_across = track["last_across"] + track["slope"] * gap
+            predict_delta = abs(across - predicted_across)
+            last_delta = abs(across - track["last_across"])
+            if predict_delta > config.row_tolerance_px:
+                continue
+            if len(track["points"]) >= 2 and last_delta > config.row_tolerance_px * 1.85:
+                continue
+            cost = predict_delta + 0.16 * last_delta + 0.025 * gap
+            if cost < best_cost:
+                best = track
+                best_cost = cost
+        if best is None:
+            track = {
+                "points": [point],
+                "last_along": along,
+                "last_across": across,
+                "slope": 0.0,
+            }
+            active.append(track)
+            all_tracks.append(track)
+        else:
+            gap = max(along - best["last_along"], 1.0)
+            observed_slope = (across - best["last_across"]) / gap
+            observed_slope = max(min(observed_slope, 0.38), -0.38)
+            best["points"].append(point)
+            best["last_along"] = along
+            best["last_across"] = 0.72 * best["last_across"] + 0.28 * across
+            best["slope"] = 0.78 * best["slope"] + 0.22 * observed_slope
+
+    return [
+        track["points"]
+        for track in all_tracks
+        if len(track["points"]) >= config.min_points_per_line
+    ]
+
+
+def _line_stats(track: Sequence[DiemPhao]) -> Tuple[float, float, List[Tuple[float, float]]]:
+    coords = [(point.x, point.y) for point in track]
+    if len(coords) < 2:
+        return 0.0, 0.0, coords
+    gaps = [
+        math.hypot(coords[i][0] - coords[i - 1][0], coords[i][1] - coords[i - 1][1])
+        for i in range(1, len(coords))
+    ]
+    return float(sum(gaps)), float(sum(gaps) / max(len(gaps), 1)), coords
+
+
+def _la_cum_nhieu_vet_song(
+    group: Sequence[DiemPhao],
+    kept_tracks,
+    angle: float,
+    support_ratio: float,
+    median_length: float,
+    config: CauHinhNhanDien,
+) -> bool:
+    if len(group) < 500 or len(kept_tracks) < 20:
+        return False
+
+    xs = [point.x for point in group]
+    ys = [point.y for point in group]
+    width = max(xs) - min(xs) + 1.0
+    height = max(ys) - min(ys) + 1.0
+    bbox_area = max(width * height, 1.0)
+    density = len(group) / bbox_area
+    fragment_ratio = len(kept_tracks) / max(len(group), 1)
+    ngang = min(abs(angle), abs(180.0 - angle)) <= 20.0
+
+    return (
+        ngang
+        and support_ratio < config.max_wave_noise_support_ratio
+        and width >= config.min_wave_noise_width_px
+        and height >= config.min_wave_noise_height_px
+        and density <= config.max_wave_noise_density
+        and median_length <= config.max_wave_noise_median_length_px
+        and fragment_ratio >= config.min_wave_noise_fragment_ratio
+    )
+
+
+def _la_cum_nhieu_dat_thua(
+    group: Sequence[DiemPhao],
+    kept_tracks,
+    support_ratio: float,
+    median_length: float,
+    config: CauHinhNhanDien,
+) -> bool:
+    if len(group) < 500 or len(kept_tracks) < 20:
+        return False
+
+    xs = [point.x for point in group]
+    ys = [point.y for point in group]
+    width = max(xs) - min(xs) + 1.0
+    height = max(ys) - min(ys) + 1.0
+    bbox_area = max(width * height, 1.0)
+    density = len(group) / bbox_area
+
+    return (
+        support_ratio < config.max_sparse_land_support_ratio
+        and width >= config.min_sparse_land_width_px
+        and height >= config.min_sparse_land_height_px
+        and density <= config.max_sparse_land_density
+        and median_length <= config.max_sparse_land_median_length_px
+    )
+
+
+def _do_chong_doc_doan(a_min: float, a_max: float, b_min: float, b_max: float) -> float:
+    return max(0.0, min(a_max, b_max) - max(a_min, b_min))
+
+
+def _loc_track_yeu_co_lap(kept_tracks, config: CauHinhNhanDien):
+    if len(kept_tracks) < 3:
+        return kept_tracks
+
+    ket_qua = []
+    for index, item in enumerate(kept_tracks):
+        track, length, _avg_gap, _coords, mean_score, along_min, along_max, across_mean = item
+        if mean_score >= float(config.isolated_track_max_mean_score):
+            ket_qua.append(item)
+            continue
+
+        so_hang_xom = 0
+        for other_index, other in enumerate(kept_tracks):
+            if other_index == index:
+                continue
+            other_length = other[1]
+            other_along_min = other[5]
+            other_along_max = other[6]
+            other_across_mean = other[7]
+            if abs(across_mean - other_across_mean) > float(config.parallel_neighbor_across_px):
+                continue
+            overlap = _do_chong_doc_doan(along_min, along_max, other_along_min, other_along_max)
+            min_overlap = min(
+                float(config.parallel_neighbor_min_overlap_px),
+                max(35.0, min(length, other_length) * 0.18),
+            )
+            if overlap < min_overlap:
+                continue
+            so_hang_xom += 1
+            if so_hang_xom >= int(config.min_parallel_neighbor_tracks):
+                break
+
+        if so_hang_xom >= int(config.min_parallel_neighbor_tracks):
+            ket_qua.append(item)
+        else:
+            for point in track:
+                point.line_id = 0
+                point.point_index = 0
+    return ket_qua
+
+
+def _lap_day_phao(clusters, config: CauHinhNhanDien, np):
+    lines: List[DayPhao] = []
+    summaries: List[CumPhao] = []
+    next_line_id = 1
+
+    for group in clusters:
+        for point in group:
+            point.line_id = 0
+            point.point_index = 0
+
+        angle = _chon_huong_day(group, config, np)
+        raw_tracks = _tach_tracks(group, angle, config)
+        angle_rad = math.radians(angle)
+        ux, uy = math.cos(angle_rad), math.sin(angle_rad)
+        kept_tracks = []
+        for track in raw_tracks:
+            track.sort(key=lambda point: point.x * ux + point.y * uy)
+            length, avg_gap, coords = _line_stats(track)
+            if length < config.min_line_length_px:
+                continue
+            if avg_gap > config.max_average_gap_px:
+                continue
+            mean_score = sum(point.score for point in track) / max(len(track), 1)
+            if mean_score < config.min_track_mean_score and (
+                length < config.min_low_score_track_length_px
+                or len(track) < int(config.min_low_score_track_points)
+            ):
+                continue
+            along_values = [point.x * ux + point.y * uy for point in track]
+            across_values = [-point.x * uy + point.y * ux for point in track]
+            kept_tracks.append(
+                (
+                    track,
+                    length,
+                    avg_gap,
+                    coords,
+                    mean_score,
+                    min(along_values),
+                    max(along_values),
+                    sum(across_values) / max(len(across_values), 1),
+                )
+            )
+
+        kept_tracks = _loc_track_yeu_co_lap(kept_tracks, config)
+        support_points = set()
+        for track, *_rest in kept_tracks:
+            for point in track:
+                support_points.add(id(point))
+
+        support_ratio = len(support_points) / max(len(group), 1)
+        longest = max((item[1] for item in kept_tracks), default=0.0)
+        if len(group) >= 80 and support_ratio < config.min_cluster_support_ratio:
+            kept_tracks = []
+        if len(kept_tracks) < 2 and longest < config.min_line_length_px * 1.8:
+            kept_tracks = []
+
+        lengths = sorted(item[1] for item in kept_tracks)
+        median_length = _phan_vi(lengths, 0.50)
+        q75_length = _phan_vi(lengths, 0.75)
+        large_regular_grid = (
+            len(group) >= 500
+            and len(kept_tracks) >= int(config.min_large_grid_line_count)
+            and support_ratio >= float(config.min_large_grid_support_ratio)
+            and q75_length >= float(config.min_large_grid_q75_length_px)
+        )
+        is_good_cluster = False
+        if len(kept_tracks) >= 2:
+            is_good_cluster = (
+                support_ratio >= config.min_good_cluster_support_ratio
+                or median_length >= config.min_good_cluster_median_length_px
+                or large_regular_grid
+            )
+        if len(group) >= 500:
+            is_good_cluster = is_good_cluster and (
+                support_ratio >= 0.70
+                or median_length >= config.min_good_cluster_median_length_px * 1.35
+                or large_regular_grid
+            )
+        if is_good_cluster and _la_cum_nhieu_vet_song(
+            group,
+            kept_tracks,
+            angle,
+            support_ratio,
+            median_length,
+            config,
+        ):
+            is_good_cluster = False
+        if is_good_cluster and _la_cum_nhieu_dat_thua(
+            group,
+            kept_tracks,
+            support_ratio,
+            median_length,
+            config,
+        ):
+            is_good_cluster = False
+        if not is_good_cluster:
+            for point in group:
+                point.cluster_id = 0
+                point.line_id = 0
+                point.point_index = 0
+            continue
+
+        for track, length, avg_gap, coords, *_rest in kept_tracks:
+            line_id = next_line_id
+            for index, point in enumerate(track, start=1):
+                point.line_id = line_id
+                point.point_index = index
+            lines.append(
+                DayPhao(
+                    line_id=line_id,
+                    cluster_id=track[0].cluster_id,
+                    angle_deg=float(angle),
+                    length_px=float(length),
+                    avg_gap_px=float(avg_gap),
+                    points=coords,
+                )
+            )
+            next_line_id += 1
+
+        xs = [point.x for point in group]
+        ys = [point.y for point in group]
+        summaries.append(
+            CumPhao(
+                cluster_id=group[0].cluster_id,
+                point_count=len(group),
+                angle_deg=float(angle),
+                line_count=len(kept_tracks),
+                support_ratio=float(support_ratio),
+                bbox_px=(
+                    int(math.floor(min(xs))),
+                    int(math.floor(min(ys))),
+                    int(math.ceil(max(xs))),
+                    int(math.ceil(max(ys))),
+                ),
+            )
+        )
+    return lines, summaries
+
+
+def nhan_dien_day_phao(config: CauHinhNhanDien, progress: ProgressCallback = None):
+    cv2, np = _can_thu_vien()
+    path = str(config.input_path).split("|", 1)[0]
+
+    _bao_cao(progress, 0, "Đang mở ảnh đầu vào")
+    image_data = _doc_anh_bgr(path, cv2, np)
+    bgr = image_data.bgr
+    crop_height, crop_width = bgr.shape[:2]
+
+    _bao_cao(progress, 10, "Đang tìm điểm phao bằng ngưỡng thích nghi")
+    points, threshold = _loc_ung_vien_diem(bgr, config, cv2, np)
+    raw_count = len(points)
+
+    _bao_cao(progress, 38, "Đang gom các điểm phao thành cụm")
+    clusters = _gom_cum_diem(points, bgr.shape, config, cv2, np)
+
+    if image_data.x_offset or image_data.y_offset:
+        for point in points:
+            point.x += image_data.x_offset
+            point.y += image_data.y_offset
+
+    _bao_cao(progress, 58, "Đang chọn hướng dây và nối điểm không bắt chéo")
+    lines, summaries = _lap_day_phao(clusters, config, np)
+
+    if config.linked_points_only:
+        output_points = [point for point in points if point.line_id > 0]
+    else:
+        output_points = [point for point in points if point.cluster_id > 0]
+    output_points.sort(key=lambda p: (p.cluster_id, p.line_id or 999999, p.point_index, p.y, p.x))
+    for index, point in enumerate(output_points, start=1):
+        point.point_id = index
+
+    _bao_cao(
+        progress,
+        100,
+        f"Hoàn tất: {len(output_points)} điểm phao, {len(lines)} dây, {len(summaries)} cụm",
+    )
+    return KetQuaNhanDien(
+        input_path=path,
+        width=image_data.width,
+        height=image_data.height,
+        crop_x=image_data.x_offset,
+        crop_y=image_data.y_offset,
+        crop_width=int(crop_width),
+        crop_height=int(crop_height),
+        threshold=threshold,
+        raw_point_count=raw_count,
+        points=output_points,
+        lines=lines,
+        clusters=summaries,
+    )
+
+
+def _ve_overlay(output_path: str, result: KetQuaNhanDien) -> str:
+    if not output_path:
+        return ""
+    cv2, np = _can_thu_vien()
+    image_data = _doc_anh_bgr(result.input_path, cv2, np)
+    bgr = image_data.bgr
+    overlay = bgr.copy()
+    for line in result.lines:
+        coords = [
+            (int(round(x - result.crop_x)), int(round(y - result.crop_y)))
+            for x, y in line.points
+        ]
+        for start, stop in zip(coords, coords[1:]):
+            if not _diem_nam_trong_anh(start, result.crop_width, result.crop_height):
+                continue
+            if not _diem_nam_trong_anh(stop, result.crop_width, result.crop_height):
+                continue
+            cv2.line(overlay, start, stop, (0, 45, 255), 2, cv2.LINE_AA)
+    for point in result.points:
+        center = (int(round(point.x - result.crop_x)), int(round(point.y - result.crop_y)))
+        if not _diem_nam_trong_anh(center, result.crop_width, result.crop_height):
+            continue
+        cv2.circle(
+            overlay,
+            center,
+            3,
+            (0, 255, 255),
+            -1,
+            cv2.LINE_AA,
+        )
+    rendered = cv2.addWeighted(bgr, 0.65, overlay, 0.35, 0)
+    if rendered.shape[1] > 2048:
+        scale = 2048.0 / float(rendered.shape[1])
+        rendered = cv2.resize(
+            rendered,
+            (2048, max(1, int(rendered.shape[0] * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    if not cv2.imwrite(str(output_path), rendered):
+        raise RuntimeError(f"Không ghi được ảnh đối chiếu: {output_path}")
+    return str(output_path)
+
+
+def _diem_nam_trong_anh(point: Tuple[int, int], width: int, height: int) -> bool:
+    return 0 <= point[0] < int(width) and 0 <= point[1] < int(height)
+
+
+def _point_fields():
+    fields = QgsFields()
+    for name, qtype in [
+        ("point_id", QVariant.Int),
+        ("cluster_id", QVariant.Int),
+        ("line_id", QVariant.Int),
+        ("pt_idx", QVariant.Int),
+        ("x_px", QVariant.Double),
+        ("y_px", QVariant.Double),
+        ("area_px", QVariant.Int),
+        ("score", QVariant.Double),
+        ("bright", QVariant.Double),
+        ("image", QVariant.String),
+    ]:
+        fields.append(QgsField(name, qtype))
+    return fields
+
+
+def _line_fields():
+    fields = QgsFields()
+    for name, qtype in [
+        ("line_id", QVariant.Int),
+        ("cluster_id", QVariant.Int),
+        ("n_points", QVariant.Int),
+        ("angle_deg", QVariant.Double),
+        ("length_px", QVariant.Double),
+        ("avg_gap_px", QVariant.Double),
+        ("image", QVariant.String),
+    ]:
+        fields.append(QgsField(name, qtype))
+    return fields
+
+
+def _hull_fields():
+    fields = QgsFields()
+    for name, qtype in [
+        ("cluster_id", QVariant.Int),
+        ("n_points", QVariant.Int),
+        ("n_lines", QVariant.Int),
+        ("angle_deg", QVariant.Double),
+        ("support", QVariant.Double),
+        ("bbox_xmin", QVariant.Int),
+        ("bbox_ymin", QVariant.Int),
+        ("bbox_xmax", QVariant.Int),
+        ("bbox_ymax", QVariant.Int),
+        ("bbox_w_map", QVariant.Double),
+        ("bbox_h_map", QVariant.Double),
+        ("bbox_ang", QVariant.Double),
+        ("bbox_area", QVariant.Double),
+        ("area_map", QVariant.Double),
+        ("image", QVariant.String),
+    ]:
+        fields.append(QgsField(name, qtype))
+    return fields
+
+
+def _minimum_rotated_bounding_frame(geometry):
+    try:
+        result = geometry.orientedMinimumBoundingBox()
+    except Exception:
+        result = None
+
+    if result is not None:
+        box_geometry = result[0] if isinstance(result, tuple) else result
+        if box_geometry is not None and not box_geometry.isEmpty():
+            points = _polygon_outer_points(box_geometry)
+            if len(points) >= 4:
+                measured = _measure_rectangle(points)
+                center = box_geometry.centroid().asPoint()
+                return {
+                    "center": QgsPointXY(center.x(), center.y()),
+                    "geometry": _rotated_frame_geometry(
+                        center.x(),
+                        center.y(),
+                        max(float(measured["width"]), 1e-9),
+                        max(float(measured["height"]), 1e-9),
+                        float(measured["angle"]),
+                    ),
+                    "width": max(float(measured["width"]), 1e-9),
+                    "height": max(float(measured["height"]), 1e-9),
+                    "angle": float(measured["angle"]),
+                }
+
+    return _pca_bounding_frame(geometry)
+
+
+def _pca_bounding_frame(geometry):
+    points = _geometry_vertices(geometry)
+    if not points:
+        centroid = geometry.centroid().asPoint()
+        return {
+            "center": QgsPointXY(centroid.x(), centroid.y()),
+            "geometry": _rotated_frame_geometry(centroid.x(), centroid.y(), 1e-9, 1e-9, 0.0),
+            "width": 1e-9,
+            "height": 1e-9,
+            "angle": 0.0,
+        }
+
+    center_x = sum(point.x() for point in points) / float(len(points))
+    center_y = sum(point.y() for point in points) / float(len(points))
+    cov_xx = 0.0
+    cov_xy = 0.0
+    cov_yy = 0.0
+    for point in points:
+        dx = point.x() - center_x
+        dy = point.y() - center_y
+        cov_xx += dx * dx
+        cov_xy += dx * dy
+        cov_yy += dy * dy
+
+    angle = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+    major_values = []
+    minor_values = []
+    for point in points:
+        dx = point.x() - center_x
+        dy = point.y() - center_y
+        major_values.append(dx * cos_a + dy * sin_a)
+        minor_values.append(-dx * sin_a + dy * cos_a)
+
+    min_major = min(major_values)
+    max_major = max(major_values)
+    min_minor = min(minor_values)
+    max_minor = max(minor_values)
+    center_major = (min_major + max_major) * 0.5
+    center_minor = (min_minor + max_minor) * 0.5
+    frame_center_x = center_x + center_major * cos_a - center_minor * sin_a
+    frame_center_y = center_y + center_major * sin_a + center_minor * cos_a
+    width = max(max_major - min_major, 1e-9)
+    height = max(max_minor - min_minor, 1e-9)
+    angle_deg = math.degrees(angle)
+    return {
+        "center": QgsPointXY(frame_center_x, frame_center_y),
+        "geometry": _rotated_frame_geometry(frame_center_x, frame_center_y, width, height, angle_deg),
+        "width": width,
+        "height": height,
+        "angle": angle_deg,
+    }
+
+
+def _rotated_frame_geometry(center_x, center_y, width, height, angle_deg):
+    angle_rad = math.radians(float(angle_deg))
+    axis_x = (math.cos(angle_rad), math.sin(angle_rad))
+    axis_y = (-math.sin(angle_rad), math.cos(angle_rad))
+    half_width = float(width) * 0.5
+    half_height = float(height) * 0.5
+
+    corners = []
+    for sign_x, sign_y in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+        x = center_x + sign_x * half_width * axis_x[0] + sign_y * half_height * axis_y[0]
+        y = center_y + sign_x * half_width * axis_x[1] + sign_y * half_height * axis_y[1]
+        corners.append(QgsPointXY(x, y))
+    corners.append(QgsPointXY(corners[0].x(), corners[0].y()))
+    return QgsGeometry.fromPolygonXY([corners])
+
+
+def _expand_bounding_frame(frame, padding):
+    center = frame.get("center")
+    if center is None:
+        center_point = frame["geometry"].centroid().asPoint()
+        center = QgsPointXY(center_point.x(), center_point.y())
+    width = max(float(frame["width"]) + 2.0 * float(padding), 1e-9)
+    height = max(float(frame["height"]) + 2.0 * float(padding), 1e-9)
+    angle = float(frame["angle"])
+    return {
+        "center": center,
+        "geometry": _rotated_frame_geometry(center.x(), center.y(), width, height, angle),
+        "width": width,
+        "height": height,
+        "angle": angle,
+    }
+
+
+def _frame_covers_points(frame_geometry, points: Sequence[QgsPointXY]) -> bool:
+    if frame_geometry is None or frame_geometry.isEmpty():
+        return False
+    for point in points:
+        point_geometry = QgsGeometry.fromPointXY(point)
+        if not frame_geometry.intersects(point_geometry):
+            return False
+    return True
+
+
+def _measure_rectangle(points):
+    unique = points[:-1] if _same_point(points[0], points[-1]) else points
+    if len(unique) < 4:
+        return {"width": 0.0, "height": 0.0, "angle": 0.0}
+
+    edges = []
+    for index, start in enumerate(unique[:4]):
+        stop = unique[(index + 1) % 4]
+        length = _distance(start, stop)
+        if length <= 1e-12:
+            continue
+        angle = math.degrees(math.atan2(stop.y() - start.y(), stop.x() - start.x()))
+        edges.append((length, angle))
+
+    if len(edges) < 2:
+        return {"width": 0.0, "height": 0.0, "angle": 0.0}
+
+    longest_index = max(range(len(edges)), key=lambda idx: edges[idx][0])
+    width = edges[longest_index][0]
+    height = edges[(longest_index + 1) % len(edges)][0]
+    angle = edges[longest_index][1]
+    return {"width": width, "height": height, "angle": angle}
+
+
+def _geometry_vertices(geometry):
+    vertices = []
+    if geometry.isMultipart():
+        polygons = geometry.asMultiPolygon()
+        for polygon in polygons:
+            for ring in polygon:
+                vertices.extend(QgsPointXY(point.x(), point.y()) for point in ring)
+    else:
+        polygon = geometry.asPolygon()
+        for ring in polygon:
+            vertices.extend(QgsPointXY(point.x(), point.y()) for point in ring)
+    return vertices
+
+
+def _polygon_outer_points(geometry):
+    polygon = geometry.asPolygon()
+    if polygon and polygon[0]:
+        return [QgsPointXY(point.x(), point.y()) for point in polygon[0]]
+    if geometry.isMultipart():
+        polygons = geometry.asMultiPolygon()
+        if polygons and polygons[0] and polygons[0][0]:
+            return [QgsPointXY(point.x(), point.y()) for point in polygons[0][0]]
+    return []
+
+
+def _same_point(first, second, tolerance=1e-9):
+    return abs(first.x() - second.x()) <= tolerance and abs(first.y() - second.y()) <= tolerance
+
+
+def _distance(first, second):
+    return math.hypot(first.x() - second.x(), first.y() - second.y())
+
+
+class _PointStylePostProcessor(QgsProcessingLayerPostProcessorInterface):
+    INSTANCE = None
+
+    @staticmethod
+    def create():
+        _PointStylePostProcessor.INSTANCE = _PointStylePostProcessor()
+        return _PointStylePostProcessor.INSTANCE
+
+    def postProcessLayer(self, layer, context, feedback):
+        if layer is None or not layer.isValid():
+            return
+        symbol = QgsMarkerSymbol.createSimple(
+            {
+                "name": "circle",
+                "color": "255,230,20,255",
+                "outline_color": "0,80,120,255",
+                "outline_width": "0.12",
+                "size": "0.9",
+                "size_unit": "MM",
+            }
+        )
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+
+class _LineStylePostProcessor(QgsProcessingLayerPostProcessorInterface):
+    INSTANCE = None
+
+    @staticmethod
+    def create():
+        _LineStylePostProcessor.INSTANCE = _LineStylePostProcessor()
+        return _LineStylePostProcessor.INSTANCE
+
+    def postProcessLayer(self, layer, context, feedback):
+        if layer is None or not layer.isValid():
+            return
+        symbol = QgsLineSymbol.createSimple(
+            {
+                "line_color": "255,35,20,255",
+                "line_width": "0.22",
+                "line_width_unit": "MM",
+            }
+        )
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+
+class _HullStylePostProcessor(QgsProcessingLayerPostProcessorInterface):
+    INSTANCE = None
+
+    @staticmethod
+    def create():
+        _HullStylePostProcessor.INSTANCE = _HullStylePostProcessor()
+        return _HullStylePostProcessor.INSTANCE
+
+    def postProcessLayer(self, layer, context, feedback):
+        if layer is None or not layer.isValid():
+            return
+        symbol = QgsFillSymbol.createSimple(
+            {
+                "color": "255,0,0,0",
+                "outline_color": "255,0,0,255",
+                "outline_width": "0.5",
+                "outline_width_unit": "MM",
+            }
+        )
+        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.triggerRepaint()
+
+
+class BuoyLineDetectorVer3(QgsProcessingAlgorithm):
+    INPUT_RASTER = "INPUT_RASTER"
+    TOP_PERCENTILE = "TOP_PERCENTILE"
+    TILE_PERCENTILE = "TILE_PERCENTILE"
+    MIN_VALUE = "MIN_VALUE"
+    MIN_SCORE = "MIN_SCORE"
+    CLUSTER_DILATE = "CLUSTER_DILATE"
+    ROW_TOLERANCE = "ROW_TOLERANCE"
+    MAX_LINK_GAP = "MAX_LINK_GAP"
+    MIN_POINTS_LINE = "MIN_POINTS_LINE"
+    MIN_LINE_LENGTH = "MIN_LINE_LENGTH"
+    LINKED_POINTS_ONLY = "LINKED_POINTS_ONLY"
+    IGNORE_GE_MARKS = "IGNORE_GE_MARKS"
+    WATER_MASK = "WATER_MASK"
+    WEAK_RECOVERY = "WEAK_RECOVERY"
+    OUTPUT_POINTS = "OUTPUT_POINTS"
+    OUTPUT_LINES = "OUTPUT_LINES"
+    OUTPUT_HULLS = "OUTPUT_HULLS"
+    OUTPUT_PREVIEW = "OUTPUT_PREVIEW"
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterRasterLayer(self.INPUT_RASTER, "Ảnh vệ tinh / Google Earth đầu vào"))
+        self.addParameter(QgsProcessingParameterNumber(self.TOP_PERCENTILE, "Phân vị sáng toàn ảnh", QgsProcessingParameterNumber.Double, 98.2, False, 80.0, 99.9))
+        self.addParameter(QgsProcessingParameterNumber(self.TILE_PERCENTILE, "Phân vị sáng theo ô cục bộ", QgsProcessingParameterNumber.Double, 97.8, False, 80.0, 99.9))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_VALUE, "Ngưỡng độ sáng tối thiểu", QgsProcessingParameterNumber.Double, 82.0, False, 0.0, 255.0))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_SCORE, "Ngưỡng tương phản tối thiểu", QgsProcessingParameterNumber.Double, 6.0, False, 0.0, 255.0))
+        self.addParameter(QgsProcessingParameterNumber(self.CLUSTER_DILATE, "Khoảng cách gom cụm (px)", QgsProcessingParameterNumber.Integer, 55, False, 3))
+        self.addParameter(QgsProcessingParameterNumber(self.ROW_TOLERANCE, "Dung sai nối cùng dây (px)", QgsProcessingParameterNumber.Double, 12.0, False, 1.0))
+        self.addParameter(QgsProcessingParameterNumber(self.MAX_LINK_GAP, "Khoảng hở tối đa giữa 2 phao liên tiếp (px)", QgsProcessingParameterNumber.Double, 90.0, False, 1.0))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_POINTS_LINE, "Số điểm tối thiểu cho một dây", QgsProcessingParameterNumber.Integer, 6, False, 2))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_LINE_LENGTH, "Chiều dài dây tối thiểu (px)", QgsProcessingParameterNumber.Double, 80.0, False, 1.0))
+        self.addParameter(QgsProcessingParameterBoolean(self.LINKED_POINTS_ONLY, "Chỉ xuất điểm đã nối được vào dây", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.IGNORE_GE_MARKS, "Bỏ qua vùng chữ/watermark Google Earth", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.WATER_MASK, "Lọc nền không phải mặt nước", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.WEAK_RECOVERY, "Phục hồi điểm phao mờ", False))
+        self.addParameter(QgsProcessingParameterFeatureSink(self.OUTPUT_POINTS, "Lớp điểm phao v3", QgsProcessing.TypeVectorPoint))
+        self.addParameter(QgsProcessingParameterFeatureSink(self.OUTPUT_LINES, "Lớp dây phao v3", QgsProcessing.TypeVectorLine))
+        self.addParameter(QgsProcessingParameterFeatureSink(self.OUTPUT_HULLS, "Lớp bao đóng xoay cụm phao v3", QgsProcessing.TypeVectorPolygon))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_PREVIEW, "Ảnh overlay đối chiếu JPEG (tuỳ chọn)", "JPEG (*.jpg *.jpeg)", optional=True))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        raster_layer = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
+        if raster_layer is None or not raster_layer.isValid():
+            raise QgsProcessingException("Raster đầu vào không hợp lệ.")
+
+        point_fields = _point_fields()
+        line_fields = _line_fields()
+        hull_fields = _hull_fields()
+        point_sink, point_dest = self.parameterAsSink(parameters, self.OUTPUT_POINTS, context, point_fields, QgsWkbTypes.Point, raster_layer.crs())
+        line_sink, line_dest = self.parameterAsSink(parameters, self.OUTPUT_LINES, context, line_fields, QgsWkbTypes.LineString, raster_layer.crs())
+        hull_sink, hull_dest = self.parameterAsSink(parameters, self.OUTPUT_HULLS, context, hull_fields, QgsWkbTypes.Polygon, raster_layer.crs())
+        if point_sink is None:
+            raise QgsProcessingException("Không tạo được lớp điểm đầu ra.")
+        if line_sink is None:
+            raise QgsProcessingException("Không tạo được lớp dây đầu ra.")
+        if hull_sink is None:
+            raise QgsProcessingException("Không tạo được lớp bao đóng đầu ra.")
+
+        config = CauHinhNhanDien(
+            input_path=str(raster_layer.source()).split("|", 1)[0],
+            top_percentile=self.parameterAsDouble(parameters, self.TOP_PERCENTILE, context),
+            tile_percentile=self.parameterAsDouble(parameters, self.TILE_PERCENTILE, context),
+            min_value=self.parameterAsDouble(parameters, self.MIN_VALUE, context),
+            min_score=self.parameterAsDouble(parameters, self.MIN_SCORE, context),
+            cluster_dilate_px=self.parameterAsInt(parameters, self.CLUSTER_DILATE, context),
+            row_tolerance_px=self.parameterAsDouble(parameters, self.ROW_TOLERANCE, context),
+            max_link_gap_px=self.parameterAsDouble(parameters, self.MAX_LINK_GAP, context),
+            min_points_per_line=self.parameterAsInt(parameters, self.MIN_POINTS_LINE, context),
+            min_line_length_px=self.parameterAsDouble(parameters, self.MIN_LINE_LENGTH, context),
+            linked_points_only=self.parameterAsBool(parameters, self.LINKED_POINTS_ONLY, context),
+            ignore_google_earth_marks=self.parameterAsBool(parameters, self.IGNORE_GE_MARKS, context),
+            use_water_background_mask=self.parameterAsBool(parameters, self.WATER_MASK, context),
+            weak_point_recovery=self.parameterAsBool(parameters, self.WEAK_RECOVERY, context),
+        )
+
+        def report(percent, message):
+            feedback.setProgress(int(percent))
+            feedback.pushInfo(str(message))
+
+        try:
+            result = nhan_dien_day_phao(config, report)
+        except RuntimeDependencyError as exc:
+            raise QgsProcessingException(str(exc))
+        except Exception as exc:
+            raise QgsProcessingException(f"Nhận diện dây phao v3 thất bại: {exc}")
+
+        image_name = os.path.basename(result.input_path)
+        extent = raster_layer.extent()
+        pixel_width_map = abs(float(extent.width()) / max(float(result.width), 1.0))
+        pixel_height_map = abs(float(extent.height()) / max(float(result.height), 1.0))
+        bbox_padding_map = max(pixel_width_map, pixel_height_map, 1e-12)
+        for point in result.points:
+            if feedback.isCanceled():
+                break
+            feature = QgsFeature(point_fields)
+            feature.setGeometry(QgsGeometry.fromPointXY(self._xy_to_map(point.x, point.y, result, raster_layer)))
+            feature["point_id"] = int(point.point_id)
+            feature["cluster_id"] = int(point.cluster_id)
+            feature["line_id"] = int(point.line_id)
+            feature["pt_idx"] = int(point.point_index)
+            feature["x_px"] = round(float(point.x), 3)
+            feature["y_px"] = round(float(point.y), 3)
+            feature["area_px"] = int(point.area_px)
+            feature["score"] = round(float(point.score), 3)
+            feature["bright"] = round(float(point.bright), 3)
+            feature["image"] = image_name
+            point_sink.addFeature(feature)
+
+        for line in result.lines:
+            if feedback.isCanceled():
+                break
+            feature = QgsFeature(line_fields)
+            qgs_points = [self._xy_to_map(x, y, result, raster_layer) for x, y in line.points]
+            feature.setGeometry(QgsGeometry.fromPolylineXY(qgs_points))
+            feature["line_id"] = int(line.line_id)
+            feature["cluster_id"] = int(line.cluster_id)
+            feature["n_points"] = int(len(line.points))
+            feature["angle_deg"] = round(float(line.angle_deg), 3)
+            feature["length_px"] = round(float(line.length_px), 3)
+            feature["avg_gap_px"] = round(float(line.avg_gap_px), 3)
+            feature["image"] = image_name
+            line_sink.addFeature(feature)
+
+        points_by_cluster: Dict[int, List[DiemPhao]] = {}
+        for point in result.points:
+            if point.cluster_id > 0:
+                points_by_cluster.setdefault(int(point.cluster_id), []).append(point)
+
+        clusters_by_id = {int(cluster.cluster_id): cluster for cluster in result.clusters}
+        hull_count = 0
+        for cluster_id in sorted(points_by_cluster):
+            if feedback.isCanceled():
+                break
+            cluster_points = points_by_cluster[cluster_id]
+            if len(cluster_points) < 3:
+                continue
+            qgs_points = [
+                self._xy_to_map(point.x, point.y, result, raster_layer)
+                for point in cluster_points
+            ]
+            hull_geom = QgsGeometry.fromMultiPointXY(qgs_points).convexHull()
+            if hull_geom.isEmpty() or QgsWkbTypes.geometryType(hull_geom.wkbType()) != QgsWkbTypes.PolygonGeometry:
+                continue
+            frame = _minimum_rotated_bounding_frame(hull_geom)
+            frame = _expand_bounding_frame(frame, bbox_padding_map)
+            for attempt in range(6):
+                if _frame_covers_points(frame["geometry"], qgs_points):
+                    break
+                frame = _expand_bounding_frame(frame, bbox_padding_map * (2.0 ** (attempt + 1)))
+            frame_geom = frame["geometry"]
+            if frame_geom.isEmpty() or QgsWkbTypes.geometryType(frame_geom.wkbType()) != QgsWkbTypes.PolygonGeometry:
+                continue
+            cluster = clusters_by_id.get(cluster_id)
+            feature = QgsFeature(hull_fields)
+            feature.setGeometry(frame_geom)
+            feature["cluster_id"] = int(cluster_id)
+            feature["n_points"] = int(len(cluster_points))
+            feature["n_lines"] = int(cluster.line_count if cluster is not None else 0)
+            feature["angle_deg"] = round(float(cluster.angle_deg), 3) if cluster is not None else 0.0
+            feature["support"] = round(float(cluster.support_ratio), 4) if cluster is not None else 0.0
+            if cluster is not None:
+                xmin, ymin, xmax, ymax = cluster.bbox_px
+            else:
+                xs = [point.x for point in cluster_points]
+                ys = [point.y for point in cluster_points]
+                xmin, ymin, xmax, ymax = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+            feature["bbox_xmin"] = int(xmin)
+            feature["bbox_ymin"] = int(ymin)
+            feature["bbox_xmax"] = int(xmax)
+            feature["bbox_ymax"] = int(ymax)
+            feature["bbox_w_map"] = round(float(frame["width"]), 6)
+            feature["bbox_h_map"] = round(float(frame["height"]), 6)
+            feature["bbox_ang"] = round(float(frame["angle"]), 6)
+            feature["bbox_area"] = round(float(frame_geom.area()), 12)
+            feature["area_map"] = round(float(frame_geom.area()), 12)
+            feature["image"] = image_name
+            hull_sink.addFeature(feature)
+            hull_count += 1
+
+        preview_path = self.parameterAsFileOutput(parameters, self.OUTPUT_PREVIEW, context)
+        if preview_path:
+            _ve_overlay(preview_path, result)
+            feedback.pushInfo(f"Đã ghi overlay đối chiếu: {preview_path}")
+
+        self._register_styles(context, point_dest, line_dest, hull_dest)
+        feedback.pushInfo(
+            "Kết quả v3: "
+            f"ứng viên={result.raw_point_count}, điểm={len(result.points)}, "
+            f"dây={len(result.lines)}, bao đóng={hull_count}, cụm={len(result.clusters)}, "
+            f"ngưỡng={result.threshold:.2f}"
+        )
+        return {
+            self.OUTPUT_POINTS: point_dest,
+            self.OUTPUT_LINES: line_dest,
+            self.OUTPUT_HULLS: hull_dest,
+            self.OUTPUT_PREVIEW: preview_path,
+        }
+
+    def name(self):
+        return "buoy_line_detector_ver3"
+
+    def displayName(self):
+        return "Nhận diện dây phao nổi từ ảnh vệ tinh v3"
+
+    def group(self):
+        return "Nhận diện dây phao"
+
+    def groupId(self):
+        return "buoy_line_detection"
+
+    def shortHelpString(self):
+        return (
+            "Bản v3 là một file Python độc lập. So với v2, thuật toán phục hồi "
+            "thêm điểm phao mờ bằng local maxima yếu, chọn hướng dây bằng cách "
+            "đánh giá các track thật theo nhiều hướng ứng viên, rồi nối điểm bằng "
+            "sweep-track có dự đoán lệch ngang để giảm nhảy hàng và bắt chéo. "
+            "Bộ lọc track yếu cô lập chỉ giữ các dây mờ khi có hàng dây song song "
+            "kề bên, nhờ đó giảm dây giả trên đảo và vệt nhiễu mặt nước. GeoTIFF "
+            "lớn được tự cắt vùng ảnh hợp lệ; mặt nạ nền nước và bộ lọc "
+            "cụm rộng-thưa giúp giảm nhiễu trên đảo/đất liền. Output gồm lớp "
+            "điểm, lớp dây, lớp bao đóng xoay cụm phao và ảnh overlay JPEG đối chiếu."
+        )
+
+    def createInstance(self):
+        return BuoyLineDetectorVer3()
+
+    @staticmethod
+    def _xy_to_map(x, y, result, raster_layer):
+        extent = raster_layer.extent()
+        x_ratio = (float(x) + 0.5) / max(float(result.width), 1.0)
+        y_ratio = (float(y) + 0.5) / max(float(result.height), 1.0)
+        map_x = extent.xMinimum() + x_ratio * extent.width()
+        map_y = extent.yMaximum() - y_ratio * extent.height()
+        return QgsPointXY(float(map_x), float(map_y))
+
+    @staticmethod
+    def _register_styles(context, point_dest, line_dest, hull_dest):
+        if context is None:
+            return
+        try:
+            details = context.layerToLoadOnCompletionDetails(point_dest)
+            details.setPostProcessor(_PointStylePostProcessor.create())
+        except Exception:
+            pass
+        try:
+            details = context.layerToLoadOnCompletionDetails(line_dest)
+            details.setPostProcessor(_LineStylePostProcessor.create())
+        except Exception:
+            pass
+        try:
+            details = context.layerToLoadOnCompletionDetails(hull_dest)
+            details.setPostProcessor(_HullStylePostProcessor.create())
+        except Exception:
+            pass
+
