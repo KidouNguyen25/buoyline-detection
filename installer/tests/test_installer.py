@@ -269,6 +269,26 @@ def test_install_failure_preserves_existing_temporary_file():
         assert not any(p.exists() for p in owned_files(scripts))
 
 
+def test_checksum_failure_rolls_back_newly_published_file():
+    payload = build_payload_once()
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        qgis_root = make_qgis_root(base, profiles=(("QGIS3", "default"),))
+        scripts = scripts_dir(qgis_root, "QGIS3", "default")
+        # Inject a deterministic checksum failure in a disposable script copy.
+        source = INSTALL_PS1.read_text(encoding="utf-8-sig")
+        anchor = "if ((Get-Sha256 $step.Source) -ne (Get-Sha256 $step.Destination)) {"
+        assert source.count(anchor) == 1
+        injected = source.replace(anchor, "if ($true) {")
+        script = base / "install_fixture.ps1"
+        script.write_text(injected, encoding="utf-8-sig")
+        result = run_powershell(script, "-PayloadRoot", str(payload),
+                                "-QgisRoot", str(qgis_root))
+        assert result.returncode != 0
+        assert "Checksum mismatch" in result.stdout + result.stderr
+        assert not any(p.exists() for p in owned_files(scripts))
+
+
 def test_moi_profile_deu_xung_dot_thi_bao_loi():
     payload = build_payload_once()
     with tempfile.TemporaryDirectory() as tmp:

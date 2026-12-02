@@ -184,10 +184,12 @@ foreach ($profile in $profiles) {
                     Remove-Item -LiteralPath $temporary -Force
                 }
             }
+            # Register newly published files before verification so checksum failure rolls them back.
+            # Existing manifest replacement is a separate transaction concern.
+            $written += $step.Destination
             if ((Get-Sha256 $step.Source) -ne (Get-Sha256 $step.Destination)) {
                 throw "Checksum mismatch after copy: $($step.Destination)"
             }
-            $written += $step.Destination
         }
     } catch {
         foreach ($path in $written) {
